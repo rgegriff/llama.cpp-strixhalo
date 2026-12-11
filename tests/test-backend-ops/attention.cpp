@@ -2276,6 +2276,7 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q5_1, GGML_TYPE_IQ4_NL, {0, 2, 1, 3}, false));
     }
 
+
     // Inkling 2 Mini full-attention prefill: one 512-token ubatch at a long KV
     for (int kv : { 1536, 16384, 65536, 131072 }) {
         for (ggml_type t : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
