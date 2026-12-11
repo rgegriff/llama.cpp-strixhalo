@@ -3,6 +3,8 @@
 #include "llama.h"
 #include "common.h"
 
+#include <cstdio>
+
 struct common_speculative;
 
 // comma separated list the provided types
@@ -91,6 +93,10 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
+
+// LLAMA_DSPARK_TOPK_LOG=<path>: the DSpark draft's top-3 per position and the server's verify results are appended
+// to this file (nullptr when unset)
+FILE * common_speculative_dspark_topk_log();
 
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);

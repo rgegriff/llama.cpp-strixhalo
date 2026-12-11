@@ -1419,6 +1419,47 @@ public:
     }
 };
 
+// LLAMA_DSPARK_TOPK_LOG: top-3 draft log (bounds the payoff of tree speculation offline), shared with the server's
+// verify log
+FILE * common_speculative_dspark_topk_log() {
+    static FILE * f = [] () -> FILE * {
+        const char * e = getenv("LLAMA_DSPARK_TOPK_LOG");
+        FILE * h = e && *e ? std::fopen(e, "a") : nullptr;
+        if (h) { setvbuf(h, nullptr, _IOLBF, 1 << 16); }
+        return h;
+    }();
+    return f;
+}
+
+// top-3 of the position: from the raw logits when the context kept them, else from the sampler's candidates
+static void dspark_topk_write(FILE * f, llama_context * ctx, int32_t idx, const llama_token_data_array * cur_p) {
+    const float * logits = llama_get_logits_ith(ctx, idx);
+    int   id[3] = { -1, -1, -1 };
+    float pr[3] = { 0, 0, 0 };
+    if (logits) {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+        float mx = -INFINITY;
+        for (int t = 0; t < n_vocab; ++t) { mx = std::max(mx, logits[t]); }
+        double z = 0.0;
+        float  lg[3] = { -INFINITY, -INFINITY, -INFINITY };
+        for (int t = 0; t < n_vocab; ++t) {
+            const float l = logits[t];
+            z += std::exp((double) (l - mx));
+            if (l > lg[2]) {
+                int k = 2;
+                while (k > 0 && l > lg[k - 1]) { lg[k] = lg[k - 1]; id[k] = id[k - 1]; --k; }
+                lg[k] = l; id[k] = t;
+            }
+        }
+        for (int k = 0; k < 3; ++k) { pr[k] = id[k] < 0 ? 0.0f : (float) (std::exp((double) (lg[k] - mx)) / z); }
+        std::fprintf(f, " L");
+    } else {
+        for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) { id[k] = cur_p->data[k].id; pr[k] = cur_p->data[k].p; }
+        std::fprintf(f, " C%d|", (int) cur_p->size);
+    }
+    std::fprintf(f, "%d:%.4f,%d:%.4f,%d:%.4f@%d", id[0], pr[0], id[1], pr[1], id[2], pr[2], cur_p->size ? cur_p->data[0].id : -1);
+}
+
 // DSpark: a semi-autoregressive Markov head (+ Confidence head) on the block, anchor-first block layout
 struct common_speculative_impl_draft_dspark final : public common_speculative_impl_draft_dflash {
     // bonus anchor (SpecForge exports) when false: slot 0 is a bonus token, not a prediction slot
@@ -1486,7 +1527,8 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
         // the markov context head returns its draft tokens in h_nextn, so its block logits are not sampled
         init({
             /* .n_draft_max      = */ sample_from_anchor ? block_size : block_size - 1,
-            /* .backend_sampling = */ !has_markov_context,
+            // the top-k log needs the host logits of every draft row, also of a markov context head
+            /* .backend_sampling = */ !has_markov_context && common_speculative_dspark_topk_log() == nullptr,
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ !has_markov_context,
         });
@@ -1583,7 +1625,7 @@ public:
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
-                const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, !has_markov_context);
+                const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, !has_markov_context || common_speculative_dspark_topk_log() != nullptr);
                 if (state) {
                     // reserved up front, so the views of the earlier tokens stay valid
                     GGML_ASSERT(block_state.size() + n_embd_dec <= block_state.capacity());
@@ -1652,8 +1694,9 @@ public:
                     dp.result_q->clear();
                 }
                 continue;
-            } else if (has_markov_context) {
+            } else if (has_markov_context && common_speculative_dspark_topk_log() == nullptr) {
                 // greedy drafts: the tokens the graph drew (argmax), read from h_nextn
+                // (with LLAMA_DSPARK_TOPK_LOG they are sampled on the host below, which has the logits to log)
                 const float * draws = llama_get_embeddings_nextn(ctx_dft);
                 GGML_ASSERT(draws && "DSpark draws missing from h_nextn");
                 for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
@@ -1693,6 +1736,19 @@ public:
                 common_sampler_accept(smpl, id, true);
 
                 result.push_back(id);
+
+                // LLAMA_DSPARK_TOPK_LOG: one line per draft, "D <pos>" then the top-3 "id:p" of each position
+                if (FILE * f = common_speculative_dspark_topk_log()) {
+                    if (i == i_draft_beg) {
+                        std::fprintf(f, "D %d", (int) dp.pos0);
+                    }
+                    dspark_topk_write(f, ctx_dft, idx, cur_p);
+                }
+            }
+
+            FILE * f_topk = common_speculative_dspark_topk_log();
+            if (f_topk && !result.empty()) {
+                std::fprintf(f_topk, "\n");
             }
 
             if (result.size() < (size_t) params.n_min) {
