@@ -11,6 +11,9 @@
 // buffer first. GGML_CUDA_FATTN_INKLING_PREFILL=0 turns the path off.
 // 128-query tiles run fp_attn2: the same arithmetic with the tile loop reordered around its memory traffic (see
 // fp_attn2).
+// GGML_CUDA_FATTN_INKLING_PREFILL_V3=1|2 runs fp_attn2 over a q8_0 cache converted into a head-major f16 layout
+// (see fp_q8_0_to_f16_hm / fp_q8_0_to_f16_vt), GGML_CUDA_FATTN_INKLING_PREFILL_FLAGS_CACHE=1 scans the mask and index
+// tensors once per graph evaluation instead of once per call.
 
 #if defined(GGML_USE_HIP)
 
@@ -68,6 +71,43 @@ static __global__ void fp_q8_0_to_f16(const char * __restrict__ x, int64_t nb1, 
     o.h2[1] = __floats2half2_rn(d*(float) (int8_t) (lo >> 16), d*(float) (int8_t) (lo >> 24));
     o.h2[2] = __floats2half2_rn(d*(float) (int8_t) (hi),       d*(float) (int8_t) (hi >> 8));
     o.h2[3] = __floats2half2_rn(d*(float) (int8_t) (hi >> 16), d*(float) (int8_t) (hi >> 24));
+    ((uint4 *) y)[i] = o.u;
+}
+
+// GGML_CUDA_FATTN_INKLING_PREFILL_V3: the same conversion into [head][pos][128]. A workgroup of fp_attn2 reads one head, so
+// in the cache's [pos][head] order it uses 256 B of every 2048 B: 8x the pages and cache lines per tile, and that, not DRAM
+// bandwidth, was what bounded the K/V loads (kernel-research/prefill/NOTES.md, round 6).
+static __global__ void fp_q8_0_to_f16_hm(const char * __restrict__ x, int64_t nb1, int64_t nb2, int n_kv, half * __restrict__ y) {
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;   // index over [head][pos][16 groups of 8]
+    if (i >= (int64_t) n_kv*FP_HKV*16) return;
+    const int j = i % 16, h = (int) (i/((int64_t) 16*n_kv)); const int64_t pos = (i/16) % n_kv;
+    const char * blk = x + pos*nb1 + h*nb2 + (j/4)*34;
+    const float d = __half2float(*(const half *) blk);
+    const uint32_t lo = *(const uint32_t *) (blk + 2 + (j%4)*8);
+    const uint32_t hi = *(const uint32_t *) (blk + 2 + (j%4)*8 + 4);
+    union { half2 h2[4]; uint4 u; } o;
+    o.h2[0] = __floats2half2_rn(d*(float) (int8_t) (lo),       d*(float) (int8_t) (lo >> 8));
+    o.h2[1] = __floats2half2_rn(d*(float) (int8_t) (lo >> 16), d*(float) (int8_t) (lo >> 24));
+    o.h2[2] = __floats2half2_rn(d*(float) (int8_t) (hi),       d*(float) (int8_t) (hi >> 8));
+    o.h2[3] = __floats2half2_rn(d*(float) (int8_t) (hi >> 16), d*(float) (int8_t) (hi >> 24));
+    ((uint4 *) y)[i] = o.u;
+}
+
+// GGML_CUDA_FATTN_INKLING_PREFILL_V3=2, V only: [head][key tile][128 rows][8 chunks], chunk c of row r holding element r of
+// the 8 keys c*8..c*8+7 of the tile. That is the V^T tile as fp_attn2 keeps it in LDS (before the row swizzle), so the kernel
+// copies it instead of transposing it once per query tile. Same values as fp_q8_0_to_f16 (same product, same rounding).
+static __global__ void fp_q8_0_to_f16_vt(const char * __restrict__ x, int64_t nb1, int64_t nb2, int n_kv, half * __restrict__ y) {
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= (int64_t) n_kv*FP_HKV*16) return;
+    const int n_kt = n_kv/FP_KT;
+    const int c = i % 8, r = (i/8) % FP_D, kt = (int) ((i/(FP_KT*16)) % n_kt), h = (int) (i/((int64_t) FP_KT*16*n_kt));
+    const char * p = x + (int64_t) (kt*FP_KT + c*8)*nb1 + h*nb2 + (r/32)*34;
+    float v[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) v[j] = __half2float(*(const half *) (p + j*nb1))*(float) *(const int8_t *) (p + j*nb1 + 2 + r % 32);
+    union { half2 h2[4]; uint4 u; } o;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) o.h2[j] = __floats2half2_rn(v[2*j], v[2*j + 1]);
     ((uint4 *) y)[i] = o.u;
 }
 
@@ -392,7 +432,9 @@ static __global__ void fp_flags2(const half * __restrict__ mask, int64_t mask_st
 //     (load, wait, ds_store in line: +24.5 KB of LDS and a memory round trip in front of the WMMAs).
 //   * the (mask, index) row values of a class-1 tile are read only when the flags do not say they repeat (fp_flags2):
 //     two gathers of 16 cache lines per wave and tile in fp_attn, none on the far tiles here.
-template <int QT, bool BAND>
+// KVL (GGML_CUDA_FATTN_INKLING_PREFILL_V3): 0 K and V are f16 [pos][head][128]; 1 both are [head][pos][128]; 2 K as 1 and V
+// as written by fp_q8_0_to_f16_vt. Only where the tiles are read from changes.
+template <int QT, bool BAND, int KVL>
 __launch_bounds__(QT/16*FP_G*FP_WAVE)
 static __global__ void fp_attn2(
         const float * __restrict__ Q, int64_t q_stride_q, int64_t q_stride_h,
@@ -418,8 +460,8 @@ static __global__ void fp_attn2(
     const float   * tbl  = table + (int64_t) q*FP_HQ*n_bins + hq*n_bins;
     const half    * mrow = mask + (int64_t) q*mask_stride;
     const int32_t * irow = idx  + (int64_t) q*n_kv;
-    constexpr int KVS = FP_HKV*FP_D;        // K and V are f16 [pos][head][128]
-    const half * Kh = K + hk*FP_D, * Vh = V + hk*FP_D;
+    constexpr int KVS = KVL ? FP_D : FP_HKV*FP_D;        // halves per key
+    const half * Kh = K + (KVL ? (int64_t) hk*n_kv*FP_D : (int64_t) hk*FP_D), * Vh = V + (KVL ? (int64_t) hk*n_kv*FP_D : (int64_t) hk*FP_D);
 
     fp_halfx16 Qb[FP_D/16];
     {
@@ -455,7 +497,8 @@ static __global__ void fp_attn2(
     auto uni = [](int c, int limit) { return __builtin_amdgcn_readfirstlane(c) < limit; };
     // the staging registers are locals of one phase (the K ones of the S WMMAs, the V ones of the O WMMAs): loads and
     // stores are unconditional so that nothing is carried around the tile loop
-    typedef uint32_t pk_t[NKLD][4]; typedef uint32_t pv_t[NVLD][4][4];
+    constexpr int NVLD2 = (FP_KT*16 + NT - 1)/NT;   // KVL 2: the V tile is FP_KT*16 uint4 in LDS order, thread tid copies tid + t*NT
+    typedef uint32_t pk_t[NKLD][4]; typedef uint32_t pv_t[NVLD2 > NVLD ? NVLD2 : NVLD][4][4];
     // thread c0 (K role) holds chunk dc of keys key0 + i*NKT/16; thread tid (V role) chunk dc of the 4 keys of group kg
     static_assert(NKT % 16 == 0 && NT % 16 == 0, "tile roles");
     const int c0 = tid - KT0, kkey0 = c0/16, kdc = c0 % 16, vdc = tid % 16, vkg0 = tid/16;
@@ -472,6 +515,17 @@ static __global__ void fp_attn2(
         }
     };
     auto load_v = [&](int kt, pv_t & pv) {
+        if (KVL == 2) {
+            const uint4 * vt = (const uint4 *) (Vh + (int64_t) kt*(FP_KT*FP_D)) + tid;
+#pragma unroll
+            for (int t = 0; t < NVLD2; ++t) {
+                if (uni(tid + t*NT, FP_KT*16)) {
+                    const uint4 x = vt[t*NT];
+                    pv[t][0][0] = x.x; pv[t][0][1] = x.y; pv[t][0][2] = x.z; pv[t][0][3] = x.w;
+                }
+            }
+            return;
+        }
         const uint4 * vp = (const uint4 *) (Vh + (int64_t) kt*(FP_KT*KVS) + vkg0*4*KVS + vdc*8);
 #pragma unroll
         for (int t = 0; t < NVLD; ++t) {
@@ -492,6 +546,14 @@ static __global__ void fp_attn2(
         }
     };
     auto store_v = [&](const pv_t & pv) {
+        if (KVL == 2) {
+#pragma unroll
+            for (int t = 0; t < NVLD2; ++t) {
+                const int e = tid + t*NT, row = e/8, c = e % 8;
+                if (uni(e, FP_KT*16)) lds[FP_LDS_K + row*FP_V_LD16 + (c ^ fp_vswz(row))] = make_uint4(pv[t][0][0], pv[t][0][1], pv[t][0][2], pv[t][0][3]);
+            }
+            return;
+        }
         uint2 * dstv = (uint2 *) (lds + FP_LDS_K);
 #pragma unroll
         for (int t = 0; t < NVLD; ++t) {
@@ -711,11 +773,11 @@ void fp_launch(cudaStream_t st, int splits, const float * Q, int64_t qsq, int64_
         flags, n_q, n_kv, kps, scale, pO, pml);
 }
 
-template <bool BAND>
+template <bool BAND, int KVL>
 void fp_launch2(cudaStream_t st, int splits, const float * Q, int64_t qsq, int64_t qsh, const half * K, const half * V,
         const half * mask, int64_t ms, const int32_t * idx, const float * table, int n_bins, const uint8_t * flags,
         int n_q, int n_kv, int kps, float scale, float * pO, float2 * pml) {
-    fp_attn2<128, BAND><<<dim3(n_q/128, splits, FP_HKV), 128/16*FP_G*FP_WAVE, 0, st>>>(Q, qsq, qsh, K, V, mask, ms, idx, table, n_bins,
+    fp_attn2<128, BAND, KVL><<<dim3(n_q/128, splits, FP_HKV), 128/16*FP_G*FP_WAVE, 0, st>>>(Q, qsq, qsh, K, V, mask, ms, idx, table, n_bins,
         flags, n_q, n_kv, kps, scale, pO, pml);
 }
 
@@ -779,11 +841,18 @@ bool ggml_cuda_flash_attn_ext_inkling_prefill(ggml_backend_cuda_context & ctx, g
     cudaStream_t st = ctx.stream();
     const half * Kf = (const half *) K->data, * Vf = (const half *) V->data;
     ggml_cuda_pool_alloc<half> Kc(ctx.pool()), Vc(ctx.pool());
+    // GGML_CUDA_FATTN_INKLING_PREFILL_V3 (default 0), 128-query tiles over a q8_0 cache: the conversion writes the f16 copy
+    // head-major (1: K and V as [head][pos][128]; 2: K the same, V as the kernel's V^T tiles) and fp_attn2 reads that.
+    // Same values, same arithmetic in the same order as fp_attn2 on the per-position copy: bit-identical output.
+    static const int v3_env = fp_env("GGML_CUDA_FATTN_INKLING_PREFILL_V3", 0);
+    const int kvl = !f16_direct && qt == 128 && v3_env > 0 ? std::min(v3_env, 2) : 0;
     if (!f16_direct) {
         const int64_t n = n_kv*FP_HKV*FP_D, ngrp = n_kv*FP_HKV*16;
         Kc.alloc(n); Vc.alloc(n);
-        fp_q8_0_to_f16<<<(ngrp + 255)/256, 256, 0, st>>>((const char *) K->data, K->nb[1], K->nb[2], (int) n_kv, Kc.ptr);
-        fp_q8_0_to_f16<<<(ngrp + 255)/256, 256, 0, st>>>((const char *) V->data, V->nb[1], V->nb[2], (int) n_kv, Vc.ptr);
+        const auto conv_k = kvl >= 1 ? fp_q8_0_to_f16_hm : fp_q8_0_to_f16;
+        const auto conv_v = kvl == 2 ? fp_q8_0_to_f16_vt : conv_k;
+        conv_k<<<(ngrp + 255)/256, 256, 0, st>>>((const char *) K->data, K->nb[1], K->nb[2], (int) n_kv, Kc.ptr);
+        conv_v<<<(ngrp + 255)/256, 256, 0, st>>>((const char *) V->data, V->nb[1], V->nb[2], (int) n_kv, Vc.ptr);
         Kf = Kc.ptr; Vf = Vc.ptr;
     }
     // short contexts (sliding-window layers, shallow depth): one split and the band bias path (fa_prefill3.hip measurements)
@@ -804,31 +873,47 @@ bool ggml_cuda_flash_attn_ext_inkling_prefill(ggml_backend_cuda_context & ctx, g
         splits = s_best;
     }
     const int kps = (n_kt + splits - 1)/splits;
-    ggml_cuda_pool_alloc<uint8_t> flags(ctx.pool(), (size_t) n_kt*(n_q/16));
+    ggml_cuda_pool_alloc<uint8_t> flags(ctx.pool());
     ggml_cuda_pool_alloc<float>   pO(ctx.pool(), (size_t) splits*FP_HQ*n_q*FP_D);
     ggml_cuda_pool_alloc<float2>  pml(ctx.pool(), (size_t) splits*FP_HQ*n_q);
     const int64_t ms = mask->nb[1]/2;
     // fp_attn2 for 128-query tiles over an f16 or converted cache: the arithmetic of fp_attn in the same order
     // (bit-identical output); the K/V tile loads overlap the WMMAs and the far tiles read no mask or index rows.
     const bool v2 = qt == 128;
+    // GGML_CUDA_FATTN_INKLING_PREFILL_FLAGS_CACHE=1 (default 0): the flags depend on the mask and index tensors only, which
+    // the attention layers of a graph share, so they are scanned once per graph evaluation into a buffer of the backend
+    // context (ggml_backend_cuda_context::fattn_flags_cache_get) instead of once per call.
+    static const bool flags_cache_env = fp_env("GGML_CUDA_FATTN_INKLING_PREFILL_FLAGS_CACHE", 0) != 0;
+    const size_t n_flags = (size_t) n_kt*(n_q/16);
+    bool flags_hit = false;
+    uint8_t * flags_ptr = flags_cache_env ? ctx.fattn_flags_cache_get(mask, idx, n_q, v2 ? 2 : 1, n_flags, flags_hit) : nullptr;
+    if (flags_ptr == nullptr) {
+        flags.alloc(n_flags);
+        flags_ptr = flags.ptr;
+    }
     {
         static const bool debug = fp_env("GGML_CUDA_FATTN_INKLING_DEBUG", 0) != 0;
-        if (debug) fprintf(stderr, "inkling prefill: taken n_q %lld n_kv %lld K %s qt %d v2 %d\n", (long long) n_q, (long long) n_kv, ggml_type_name(K->type), qt, v2);
+        if (debug) fprintf(stderr, "inkling prefill: taken n_q %lld n_kv %lld K %s qt %d v2 %d kvl %d flags %s\n", (long long) n_q, (long long) n_kv,
+            ggml_type_name(K->type), qt, v2, kvl, flags_hit ? "cached" : flags_ptr == flags.ptr ? "scan" : "scan+cache");
     }
-    if (v2) {
-        fp_flags2<<<dim3(n_kt, n_q/16), 256, 0, st>>>((const half *) mask->data, ms, (const int32_t *) idx->data, (int) n_kv, flags.ptr);
+    if (flags_hit) {
+        // scanned by an earlier call of this graph evaluation (and by the same kernel launch of a replayed graph)
+    } else if (v2) {
+        fp_flags2<<<dim3(n_kt, n_q/16), 256, 0, st>>>((const half *) mask->data, ms, (const int32_t *) idx->data, (int) n_kv, flags_ptr);
     } else {
-        fp_flags<<<dim3(n_kt, n_q/16), 256, 0, st>>>((const half *) mask->data, ms, (const int32_t *) idx->data, (int) n_kv, flags.ptr);
+        fp_flags<<<dim3(n_kt, n_q/16), 256, 0, st>>>((const half *) mask->data, ms, (const int32_t *) idx->data, (int) n_kv, flags_ptr);
     }
     const int64_t qsq = Q->nb[1]/4, qsh = Q->nb[2]/4, kvps = FP_HKV*FP_D;
     const auto args = [&](auto launcher) {
         launcher(st, splits, (const float *) Q->data, qsq, qsh, Kf, Vf, kvps, (const half *) mask->data, ms, (const int32_t *) idx->data,
-                 (const float *) table->data, (int) table->ne[0], flags.ptr, (int) n_q, (int) n_kv, kps, scale, pO.ptr, pml.ptr);
+                 (const float *) table->data, (int) table->ne[0], flags_ptr, (int) n_q, (int) n_kv, kps, scale, pO.ptr, pml.ptr);
     };
     if (v2) {
-        const auto launch2 = band ? fp_launch2<true> : fp_launch2<false>;
+        const auto launch2 = kvl == 2 ? (band ? fp_launch2<true, 2> : fp_launch2<false, 2>)
+                           : kvl == 1 ? (band ? fp_launch2<true, 1> : fp_launch2<false, 1>)
+                                      : (band ? fp_launch2<true, 0> : fp_launch2<false, 0>);
         launch2(st, splits, (const float *) Q->data, qsq, qsh, Kf, Vf, (const half *) mask->data, ms, (const int32_t *) idx->data,
-                (const float *) table->data, (int) table->ne[0], flags.ptr, (int) n_q, (int) n_kv, kps, scale, pO.ptr, pml.ptr);
+                (const float *) table->data, (int) table->ne[0], flags_ptr, (int) n_q, (int) n_kv, kps, scale, pO.ptr, pml.ptr);
     } else switch (qt) {
         // 128-query tiles take fp_attn2 above
         case 64:  band ? args(fp_launch<64, true>) : args(fp_launch<64, false>); break;
