@@ -32,6 +32,7 @@ How to use this when upstream moves:
 | 11 | K/V row lists on AMD (qwen4exp QSA) | 4 | - |
 | 12 | docs (FORK.md, FORK-QSA.md, this file) | 1 | all |
 | 13 | kernel-research (out of tree) | 1 | - |
+| 14 | qwen4exp prompt batches on RDNA 3.5 | 7 | - (added on top after the reshape; its docs commit touches FORK.md) |
 
 ## 0. Upstream backport
 
@@ -280,3 +281,24 @@ of this layout.
   server (GTT gate).
 - llama-bench, one round, Inkling live env, q8_0 KV, d32768: pp512 728 against 726, tg128 30.56 against 30.53 tok/s.
   First pass: Qwen4 pp512 @ d65536 743 against 716, tg128 33.34 against 33.45.
+
+## 14. qwen4exp prompt batches on RDNA 3.5
+
+Added on top of the reshaped series on 2026-12-11.
+
+- `CUDA: ssm-conv: fused conv state of recurrent layers for prompt batches` (`GGML_CUDA_SSM_CONV_STATE_LONG`, default on, bit-identical)
+- `CUDA: MoE weighted reduction: launch the blocks in memory order` (no switch, same arithmetic)
+- `CUDA: dsv4 hc pre/post: index the rows through a 2-D grid` (no switch, same arithmetic)
+- `CUDA: conv-2d-dw: depthwise conv with a bf16 kernel` (`GGML_CUDA_CONV_2D_DW_BF16`, default on; summation order differs from im2col + mul_mat)
+- `HIP: mmf: bf16 WMMA matmul for few rows of a long K` (`GGML_CUDA_BF16_WMMA`, default off)
+- `tests : test-backend-ops: qwen4exp prompt-batch shapes`
+- `docs : qwen4exp prompt batches on RDNA3.5: notes and FORK.md switches`
+
+Qwen4-35B-A3B Q8_0, real text, 512-token batches: about +11% prompt throughput with the defaults, about +24% with
+`GGML_CUDA_INKLING_Q8_DENSE=1` and `GGML_CUDA_BF16_WMMA=2`; mean KLD at the model's arithmetic floor (~0.008).
+Notes: `kernel-research/qwen4-prefill/NOTES.md`.
+
+Upstreamability gaps: the conv-state and MoE-reduction changes are generic and the closest to upstreamable (they need
+NVIDIA numbers); the bf16 depthwise conv needs Vulkan/Metal parity or a fallback note; `GGML_CUDA_BF16_WMMA` is an
+RDNA 3.5 tuning switch and would have to become a table entry in the matmul selection.
+

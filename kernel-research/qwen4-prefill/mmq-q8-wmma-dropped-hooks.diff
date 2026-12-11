@@ -1,0 +1,56 @@
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index f834edfb5..c48e897ce 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -3,6 +3,7 @@
+ #include "quantize.cuh"
+ #include "mmid.cuh"
+ #include "mmq-inkling-moe.cuh"
++#include "mmq-q8-wmma.cuh"
+ 
+ #include <cstdint>
+ 
+@@ -257,11 +258,19 @@ void ggml_cuda_mul_mat_q(
+     // It takes the ids helper and the Q8_1 quantization from this function and replaces the MMQ tile loop.
+     const bool use_inkling_moe = ids && ggml_cuda_mmq_inkling_moe_applies(src0->type, cc, ne00, ne01, ne02, prec_src1, fusion != nullptr);
+ 
++    // Q8_0 experts on RDNA3.5 at prompt batches: WMMA kernel on expert-aligned column tiles, GGML_CUDA_MMID_Q8_WMMA=1 enables.
++    const bool use_q8_wmma_id = ids && ne03 == 1 && ne12 >= 64 &&
++        (ne12*ids->ne[0] + GGML_CUDA_MMQ_Q8_WMMA_J - 1)/GGML_CUDA_MMQ_Q8_WMMA_J + ne02 <= 65535 &&
++        ggml_cuda_mmq_q8_wmma_id_applies(src0->type, cc, ne00, ne01, ne02, nb01, nb02, src0_d, prec_src1, fusion != nullptr);
++
+     int J_best        = 0;
+     int nthreads_best = 0;
+     if (use_inkling_moe) {
+         J_best        = GGML_CUDA_INKLING_MOE_J;
+         nthreads_best = GGML_CUDA_INKLING_MOE_NTHREADS;
++    } else if (use_q8_wmma_id) {
++        J_best        = GGML_CUDA_MMQ_Q8_WMMA_J;
++        nthreads_best = GGML_CUDA_MMQ_Q8_WMMA_NTHREADS;
+     } else {
+         int64_t ncols_opt = ne11;
+         if (ids) {
+@@ -329,6 +338,11 @@ void ggml_cuda_mul_mat_q(
+             ggml_cuda_mmq_inkling_q8_dense((const char *) src0_d, src1_q8_1.get(), dst_d, ne00, ne01, ne11, src0->nb[1], s1, stream);
+             return;
+         }
++        if (!use_native_fp4 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
++                ggml_cuda_mmq_q8_wmma_dense_applies(src0->type, cc, ne00, ne01, ne11, nb01, src0_d, prec_src1, fusion != nullptr)) {
++            ggml_cuda_mmq_q8_wmma_dense(ctx, (const char *) src0_d, src1_q8_1.get(), dst_d, ne00, ne01, ne11, nb01, s1);
++            return;
++        }
+ 
+         // Stride depends on quantization format
+         const int64_t s12 = use_native_fp4 ?
+@@ -422,6 +436,11 @@ void ggml_cuda_mul_mat_q(
+             tile_spec.get(), dst_d, ne00, ne01, ne02, ne12, n_expert_used, nb01, nb02, s1, ntj, stream);
+         return;
+     }
++    if (use_q8_wmma_id) {
++        ggml_cuda_mmq_q8_wmma_id(src0_d, src1_q8_1.get(), ids_dst.get(), (const int32_t *) ids->data, ids->nb[1] / ggml_element_size(ids),
++            tile_spec.get(), dst_d, ne00, ne01, ne02, ne12, n_expert_used, nb01, nb02, s1, ntj, stream);
++        return;
++    }
+ 
+     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
+     const mmq_args args = {

@@ -62,6 +62,9 @@ All are environment variables read once per process. Unset means the default.
 | `GGML_CUDA_INKLING_MOE` | on | dedicated IQ4_NL `MUL_MAT_ID` WMMA kernel on RDNA 3.5 | `=0` |
 | `LLAMA_DSPARK_GREEDY_CHAIN` | off | Inkling 2 DSpark draft: chain the rnn Markov head on the argmax and build no in-graph draws (fewer ops per draft). Probabilistic drafting (`--spec-draft-sampling probabilistic`) is then ignored | leave unset |
 | `GGML_CUDA_MMID_Q8_MMQ_MIN` | `4` | RDNA 3.5: Q8_0 `MUL_MAT_ID` goes to MMQ from this many tokens (MMVQ below) | `=0` (stock table) |
+| `GGML_CUDA_SSM_CONV_STATE_LONG` | on | upstream's fused conv state of a recurrent layer (CONCAT of the state and the transposed input, state store, SSM_CONV, SILU) also takes prompt batches: above 32 tokens a second kernel splits the tokens into chunks of 32, reads the input in place and stores the state from the first chunk. Without it a prompt batch builds the concat through the strided-source kernel (812 us per layer at 512 tokens x 8192 channels, against 160 us for the whole chain). Same sums in the same order, bit-identical | `=0` |
+| `GGML_CUDA_CONV_2D_DW_BF16` | on | the depthwise conv takes bf16 kernels, so the PLE conv of qwen4exp runs as one direct conv instead of im2col + mul_mat (6 ms less per 512-token prompt batch). Not bit-identical to that form (summation order) | `=0` |
+| `GGML_CUDA_BF16_WMMA` | off | RDNA 3.5, prompt batches (64..4096 tokens): matmuls with 64..272 rows of at least 1024 values run on the bf16 WMMA instruction with all rows in one workgroup and a split K (`mmf-bf16-wmma.cu`). `1`: bf16 weights (BLAS widens them to f32 on every call); `2`: also q8_0 weights in that row range (MMQ runs row counts that are not a multiple of 128 on its fallback tiles). The activations are rounded to bf16 instead of being kept in f32 (bf16 weights) or quantized to 8 bits (q8_0 weights). Qwen4 hyper-connection down projections (260 rows of 8192) at 512 tokens: bf16 482 -> 300 us, q8_0 636 -> 200 us in the model | leave unset |
 | `--spec-type suffix`, `LLAMA_SPEC_SUFFIX` | off | session-wide suffix drafter after SuffixDecoding (arXiv 2411.04975), see below. `LLAMA_SPEC_SUFFIX=key=value,...` overrides its parameters and does nothing without the spec type | leave `suffix` out of `--spec-type` |
 | `LLAMA_SERVER_CKPT_KEEP_RESTORED` | off | llama-server, models with a recurrent state: a prompt that starts from a restored context checkpoint takes its first checkpoint at the place it was restored from, i.e. it copies the state it just loaded back out of the device. `1` keeps the restored checkpoint (moved to the end of the list, protected from eviction like one made by the current task) when its token count and positions match and nothing was decoded in between; `2` saves it anyway, compares the bytes with the restored one and logs the result (debug). One state copy less per request; same outputs | leave unset |
 | `LLAMA_SERVER_CKPT_MERGE_NEAR` | off | llama-server: `N` > 0 drops the prompt break (and its checkpoint) at the start of the last user message when another checkpoint lies at most `N` tokens before it, so a short follow-up turn is two passes instead of three. An edit of the last message then restores that earlier checkpoint and re-reads up to `N` more tokens. It changes how the prompt is split into batches, and results are not bit-identical across batch splits (with or without this switch a cached prompt and the same prompt read from scratch can differ at near-tied tokens) | leave unset |
@@ -102,6 +105,17 @@ Removed on 2026-12-10 as experiments that did not pay: `GGML_CUDA_FATTN_INKLING_
 the router mode `GGML_CUDA_INKLING_F32_GEMM=1` (any non-zero value now means `2`). Setting the others, or the three
 switches above, does nothing. `GGML_CUDA_FATTN_VEC_GQA` is now off by default.
 
+## Qwen4-35B-A3B prompt batches
+
+Where a 512-token prompt batch of the Q8_0 model goes on gfx1151, what was changed and what did not pay:
+`kernel-research/qwen4-prefill/NOTES.md`. Changed without a switch (same arithmetic per element): the MoE weighted
+reduction launches its blocks in memory order (579 -> 192 us per layer), the hyper-connection pre/post kernels index
+their rows through a 2-D grid instead of dividing in every thread.
+
+Switches that are off by default and help this model: `GGML_CUDA_INKLING_Q8_DENSE=1` (the dense q8_0 projections,
+attn_qkv_gate 1827 -> 1083 us) and `GGML_CUDA_BF16_WMMA=2`. Neither is bit-identical; on this model any change of
+arithmetic moves the mean KLD to the same ~0.008 (a 256-token ubatch instead of 512: 0.0078).
+
 ## Suffix drafter
 
 `--spec-type suffix` adds a drafter without a model (`common/suffix-draft.*`). It keeps one token log per server
@@ -137,6 +151,8 @@ compares speed, acceptance and outputs between two runs).
 
 ## Tests
 
+`-o SSM_CONV_STATE` has the prompt-batch cases of the fused conv state, `-o MUL_MAT` (with `GGML_CUDA_BF16_WMMA=2`) the
+Qwen4 hyper-connection shapes, `-o CONV_2D_DW` the PLE conv with a bf16 kernel.
 `test-backend-ops -o FLASH_ATTN_EXT`, `-o MUL_MAT_ID` and `-o MUL_MAT_VEC_SHARED` compare each added path against the
 CPU backend; the 24/8-head `FLASH_ATTN_EXT` indexed-bias cases (kv 65536 / 32768 / 4096) reach the dedicated decode,
 small-batch and prefill kernels. Upstream's `SITU`, `L2_CLIP`, `REL_BIAS`, `SHORT_CONV`, `DEPTH_MIX` and `LOOP_CTRL` cases
