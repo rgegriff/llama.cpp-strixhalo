@@ -11030,6 +11030,16 @@ struct test_flash_attn_ext : public test_case {
         ggml_flash_attn_ext_set_sinks(out, s);
         ggml_flash_attn_ext_set_n_kv_max(out, n_kv_max);
         ggml_prec_set_acc(out, prec);
+        if (getenv("FA_PERF_INDEXED_BIAS") && mask && mask_heads == 1 && nr23[1] == 1 && n_kv_max == 0) {
+            // Inkling 2: a per-head bias table indexed per KV position (the path the GQA decode kernel needs)
+            // mode 3: the extents of Inkling 2 Mini (1024 exact bins and one far bin) instead of 64 bins
+            const int64_t n_bins = atoi(getenv("FA_PERF_INDEXED_BIAS")) == 3 ? 1025 : 64;
+            ggml_tensor * btab = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_bins, q->ne[2], q->ne[1]*q->ne[3]);
+            ggml_set_name(btab, "btab");
+            ggml_tensor * bidx = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, q->ne[1]*q->ne[3]);
+            ggml_set_name(bidx, "bidx");
+            ggml_flash_attn_ext_set_bias(out, btab, bidx);
+        }
         ggml_set_name(out, "out");
 
         return out;
@@ -11041,7 +11051,19 @@ struct test_flash_attn_ext : public test_case {
                 // make the sink values more noticeable in order to trigger a test failure when the implementation is wrong
                 init_tensor_uniform(t, -10.0f, 10.0f);
             } else if (strcmp(t->name, "m") == 0) {
-                if (mask_heads > 1) {
+                const char * mode = getenv("FA_PERF_INDEXED_BIAS");
+                if (mode && atoi(mode) >= 2 && mask_heads == 1) {
+                    // causal mask of queries at the end of the KV (model-like prefill)
+                    std::vector<ggml_fp16_t> data(ggml_nelements(t));
+                    const int64_t n_kv = t->ne[0];
+                    for (int64_t r = 0; r < ggml_nrows(t); ++r) {
+                        const int64_t q = r % t->ne[1];
+                        for (int64_t k = 0; k < n_kv; ++k) {
+                            data[r*n_kv + k] = ggml_fp32_to_fp16(k <= n_kv - nb + q ? 0.0f : -INFINITY);
+                        }
+                    }
+                    ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+                } else if (mask_heads > 1) {
                     std::vector<ggml_fp16_t> data(ggml_nelements(t));
                     for (int64_t b = 0; b < t->ne[3]; ++b) {
                         for (int64_t h = 0; h < t->ne[2]; ++h) {
@@ -11060,6 +11082,32 @@ struct test_flash_attn_ext : public test_case {
                 } else {
                     init_tensor_kq_mask(t);
                 }
+            } else if (strcmp(t->name, "bidx") == 0) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                const char * mode = getenv("FA_PERF_INDEXED_BIAS");
+                if (mode && atoi(mode) >= 2) {
+                    // model-like: queries are the last rows of the KV, 32 exact bins then log2 buckets up to bin 63
+                    // (mode 3: 1024 exact bins, then bin 1024)
+                    const int64_t n_kv = t->ne[0], n_q = t->ne[1];
+                    const bool mini = atoi(mode) == 3;
+                    for (int64_t q = 0; q < n_q; ++q) {
+                        for (int64_t k = 0; k < n_kv; ++k) {
+                            const int64_t rel = (n_kv - n_q + q) - k;
+                            int32_t bin = -1;
+                            if (rel >= 0 && mini) {
+                                bin = (int32_t) std::min<int64_t>(rel, 1024);
+                            } else if (rel >= 0) {
+                                bin = rel < 32 ? (int32_t) rel : (int32_t) std::min<int64_t>(63, 32 + 63 - __builtin_clzll((unsigned long long) rel) - 5);
+                            }
+                            data[q*n_kv + k] = bin;
+                        }
+                    }
+                } else {
+                    for (size_t i = 0; i < data.size(); ++i) {
+                        data[i] = int32_t((i*7) % 64);
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
             } else {
                 init_tensor_uniform(t);
             }
@@ -16255,6 +16303,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 1100, 256, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, true));
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 1100,   7, 2, 33, false, true, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(72, 2, 3, 545, 65, 1, 17, false, true, GGML_TYPE_F16, 10.0f, true));
+    // fork: shapes that reach the dedicated Inkling 2 kernels on RDNA3 (fattn-inkling*.cu): 24 Q heads over 8 K/V heads,
+    // one sequence. Decode (1 query, q8_0/q4_0, >= 65536 keys), small-batch verify (2..16 queries, >= 32768 keys),
+    // WMMA prefill (a multiple of 32 queries, q8_0 or f16).
+    for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 65536, 1, 1, 33, false, true, type));
+        for (int nb : { 2, 5, 16 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 32768, nb, 1, 33, false, true, type));
+        }
+    }
+    for (int nb : { 64, 128 }) {
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 4096, nb, 1, 33, false, true, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 4096, nb, 1, 33, false, true, GGML_TYPE_Q8_0, 0.0f, false, true));
+    }
 
     // Head and KV tails in non-causal vision attention.
     test_cases.emplace_back(new test_flash_attn_ext(72, 72, 4, {1, 1}, 64, 65, false, false));
@@ -17333,6 +17394,31 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 1, 2, 3}, true, false, 0));
     }
 
+    // Inkling 2 Mini full-attention prefill: one 512-token ubatch at a long KV
+    for (int kv : { 1536, 16384, 65536, 131072 }) {
+        for (ggml_type t : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, 512, true, false, 0, 0, GGML_PREC_F32, t, t));
+        }
+    }
+    // the same with a 1024-token ubatch
+    for (int kv : { 1536, 16384, 65536, 131072 }) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, 1024, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    }
+    // Inkling 2 Mini full-attention decode: D=128, 8 KV heads x 3 query heads, one token, long KV.
+    for (int kv : { 32768, 131072, 262144 }) {
+        for (ggml_type t : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, t, t));
+        }
+    }
+    // Inkling 2 Mini decode and speculative-decoding verify: 1..8 queries with sinks over a q8_0 cache in the
+    // [pos][head] layout of llama_kv_cache, at window-layer and full-attention lengths (run with FA_PERF_INDEXED_BIAS=3).
+    // The repeated call keeps K and V of the shorter lengths in the GPU's 32 MB cache (16384 keys are 36 MB), which a
+    // model never does: kernels that are bound by memory in the model look up to 1.7x better here below ~32k keys.
+    for (int kv : { 1280, 2048, 4096, 8192, 16384, 24576, 32768, 65536 }) {
+        for (int nb : { 1, 2, 4, 6, 8 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, nb, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
+        }
+    }
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680, 4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
