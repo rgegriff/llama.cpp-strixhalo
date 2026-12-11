@@ -16346,6 +16346,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 4, 5000, 512, 2, n_slices, type_KV));
         }
     }
+    // Qwen4 QSA shapes: head size 256, 16 Q heads on 2 K/V heads, lists of 2304 cells per token
+    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+        for (int64_t n_cells : {16384, 65536}) {
+            // decode and drafts: one list per token
+            for (int64_t n_slices : {1, 4, 8}) {
+                test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, n_cells, 2304, 1, n_slices, type_KV));
+            }
+            // prompt: 512 tokens, one list per group of 8
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, n_cells, 8*2304, 8, 64, type_KV));
+        }
+        // a last group that is short of 8 tokens is padded by the graph, 5 groups of a 40 token ubatch
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 16384, 8*2304, 8, 5, type_KV));
+    }
     // QSA prefill: a few tokens per slice over their group's cells
     for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
         for (int64_t nb : {2, 7, 8}) {
