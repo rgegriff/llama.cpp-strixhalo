@@ -284,6 +284,121 @@ __global__ __launch_bounds__(PLAN_THREADS) void plan_tiles(
     }
 }
 
+// Dense Q8_0 x Q8_1_MMQ (attention projections of Inkling 2 Mini at prefill). The MoE kernel's structure without the
+// table lookup: the q8_0 bytes are the WMMA weight fragment. BM 128 rows x BN 64 tokens, 4 waves (32 rows x 64 tokens
+// each), one LDS buffer (28 KB, two workgroups per CU) refilled from registers that were loaded during the compute.
+#ifndef GGML_INK_Q8D_BN
+#define GGML_INK_Q8D_BN 64
+#endif
+namespace dense {
+constexpr int D_BM = 128, D_BN = GGML_INK_Q8D_BN, D_NT = 128, D_RPW = 32, D_RT = 2, D_TT = D_BN/16;
+constexpr int D_W_STRIDE = 144;                 // 4 blocks x 32 qs + 16 pad
+constexpr int D_W_CHUNK  = 4*34;                // 136 bytes of q8_0 per row per 128 K
+constexpr int D_LDS_W = D_BM*D_W_STRIDE, D_LDS_D = D_BM*8, D_LDS_Y = D_BN*Y_STRIDE;
+constexpr int D_LDS_BYTES = D_LDS_W + D_LDS_D + D_LDS_Y;
+constexpr int D_NY = (D_LDS_Y/16 + D_NT - 1)/D_NT;   // i32x4 per thread for the Y tile
+static_assert(D_LDS_BYTES <= 32768, "two workgroups per CU");
+}
+
+__global__ __launch_bounds__(dense::D_NT, 2) void mul_mat_q8_0_dense(
+        const char * __restrict__ x, const char * __restrict__ y, float * __restrict__ dst,
+        const int ncols_x, const int stride_row_x, const int ncols_y, const int stride_col_dst) {
+    using namespace dense;
+    extern __shared__ __align__(16) char lds[];
+    char * wqs = lds; char * wd = lds + D_LDS_W; char * yl = wd + D_LDS_D;
+
+    const int tid = threadIdx.x, wid = tid/32, lane = tid%32, r = lane%16, hl = lane/16;
+    const int row0 = blockIdx.x*D_BM, col0 = blockIdx.y*D_BN;
+    const int ntok = min(D_BN, ncols_y - col0), ntt = (ntok + 15)/16;
+    const char * xrow = x + (int64_t) (row0 + tid)*stride_row_x;
+    const char * ycol = y + (int64_t) col0*Y_STRIDE;
+    const int64_t ystride_chunk = (int64_t) ncols_y*Y_STRIDE;
+    const int nchunks = ncols_x/BK;
+
+    uint32_t wreg[34];
+    i32x4 yreg[D_NY];
+    auto load_chunk = [&](const int c) {
+        const uint2 * src = (const uint2 *) (xrow + c*D_W_CHUNK);
+#pragma unroll
+        for (int i = 0; i < 17; ++i) { const uint2 v = src[i]; wreg[2*i] = v.x; wreg[2*i + 1] = v.y; }
+        const i32x4 * ysrc = (const i32x4 *) (ycol + c*ystride_chunk);
+#pragma unroll
+        for (int i = 0; i < D_NY; ++i) { const int idx = i*D_NT + tid; if (idx < D_LDS_Y/16) yreg[i] = ysrc[idx]; }
+    };
+    auto store_chunk = [&]() {
+        const uint32_t * w = wreg;
+        i32x4 * q = (i32x4 *) (wqs + tid*D_W_STRIDE);
+        // block 0: d at byte 0, qs at 2; block 1: d 34, qs 36 (dword 9); block 2: d 68, qs 70; block 3: d 102, qs 104 (dword 26)
+#define AB(i) (int) __builtin_amdgcn_alignbit(w[(i) + 1], w[(i)], 16)
+        q[0] = i32x4{AB(0),  AB(1),  AB(2),  AB(3)};  q[1] = i32x4{AB(4),  AB(5),  AB(6),  AB(7)};
+        q[2] = i32x4{(int) w[9],  (int) w[10], (int) w[11], (int) w[12]}; q[3] = i32x4{(int) w[13], (int) w[14], (int) w[15], (int) w[16]};
+        q[4] = i32x4{AB(17), AB(18), AB(19), AB(20)}; q[5] = i32x4{AB(21), AB(22), AB(23), AB(24)};
+        q[6] = i32x4{(int) w[26], (int) w[27], (int) w[28], (int) w[29]}; q[7] = i32x4{(int) w[30], (int) w[31], (int) w[32], (int) w[33]};
+#undef AB
+        *(uint2 *) (wd + tid*8) = uint2{(w[0] & 0xffffu) | (w[8] & 0xffff0000u), (w[17] & 0xffffu) | (w[25] & 0xffff0000u)};
+        i32x4 * yq = (i32x4 *) yl;
+#pragma unroll
+        for (int i = 0; i < D_NY; ++i) { const int idx = i*D_NT + tid; if (idx < D_LDS_Y/16) yq[idx] = yreg[i]; }
+    };
+
+    float sum[D_RT][D_TT][8];
+#pragma unroll
+    for (int a = 0; a < D_RT; ++a)
+#pragma unroll
+        for (int b = 0; b < D_TT; ++b)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) sum[a][b][e] = 0.0f;
+    const i32x8 zero = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    load_chunk(0);
+    for (int c = 0; c < nchunks; ++c) {
+        store_chunk();
+        __syncthreads();
+        if (c + 1 < nchunks) load_chunk(c + 1);
+#pragma unroll
+        for (int b = 0; b < BK/32; ++b) {
+            i32x4 wlo[D_RT], whi[D_RT]; float dw[D_RT];
+#pragma unroll
+            for (int a = 0; a < D_RT; ++a) {
+                const int row = wid*D_RPW + a*16 + r;
+                wlo[a] = *(const i32x4 *) (wqs + row*D_W_STRIDE + b*32);
+                whi[a] = *(const i32x4 *) (wqs + row*D_W_STRIDE + b*32 + 16);
+                dw[a]  = __half2float(__ushort_as_half(*(const unsigned short *) (wd + row*8 + b*2)));
+            }
+#pragma unroll
+            for (int t = 0; t < D_TT; ++t) {
+                if (t >= ntt) break;
+                const char * yt = yl + (t*16 + r)*Y_STRIDE + 16 + b*32;
+                const i32x4 ylo = *(const i32x4 *) yt, yhi = *(const i32x4 *) (yt + 16);
+                float dy[8];
+#pragma unroll
+                for (int e = 0; e < 8; ++e) dy[e] = *(const float *) (yl + (t*16 + 2*e + hl)*Y_STRIDE + b*4);
+#pragma unroll
+                for (int a = 0; a < D_RT; ++a) {
+                    i32x8 acc = wmma_iu8(ylo, wlo[a], zero);
+                    acc       = wmma_iu8(yhi, whi[a], acc);
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) sum[a][t][e] += (float) acc[e]*(dw[a]*dy[e]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int t = 0; t < D_TT; ++t) {
+        if (t >= ntt) break;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int j = t*16 + 2*e + hl;
+            if (j < ntok) {
+                float * drow = dst + (int64_t) (col0 + j)*stride_col_dst + row0 + wid*D_RPW + r;
+#pragma unroll
+                for (int a = 0; a < D_RT; ++a) drow[a*16] = sum[a][t][e];
+            }
+        }
+    }
+}
+
 #endif // defined(GGML_USE_HIP)
 
 } // namespace inkling_moe
@@ -325,5 +440,26 @@ void ggml_cuda_mmq_inkling_moe(
 #else
     GGML_UNUSED_VARS(x, y_q8, ids_dst, ids, si1, tile_spec, dst, ne00, ne01, ne02, n_tokens, n_expert_used, nb01, nb02, s1, ntj, stream);
     GGML_ABORT("ggml_cuda_mmq_inkling_moe is HIP-only");
+#endif
+}
+
+bool ggml_cuda_mmq_inkling_q8_dense_applies(ggml_type type, int cc, int64_t ne00, int64_t ne01, int64_t ne11, ggml_prec prec_src1, bool has_fusion) {
+    static const bool enabled = [] { const char * e = getenv("GGML_CUDA_INKLING_Q8_DENSE"); return e != nullptr && atoi(e) != 0; }();
+    return enabled && !has_fusion && type == GGML_TYPE_Q8_0 && prec_src1 == GGML_PREC_Q8 && GGML_CUDA_CC_IS_RDNA3_5(cc) &&
+        amd_wmma_available(cc) && ne00 % inkling_moe::BK == 0 && ne00 > 0 && ne01 % inkling_moe::dense::D_BM == 0 &&
+        ne01/inkling_moe::dense::D_BM <= 65535 && ne11 >= 64 && (ne11 + inkling_moe::dense::D_BN - 1)/inkling_moe::dense::D_BN <= 65535;
+}
+
+void ggml_cuda_mmq_inkling_q8_dense(const char * x, const char * y_q8, float * dst, int64_t ne00, int64_t ne01, int64_t ne11,
+        int64_t nb01, int64_t s1, cudaStream_t stream) {
+#if defined(GGML_USE_HIP)
+    using namespace inkling_moe;
+    CUDA_SET_SHARED_MEMORY_LIMIT(mul_mat_q8_0_dense, dense::D_LDS_BYTES);
+    const dim3 grid((unsigned) (ne01/dense::D_BM), (unsigned) ((ne11 + dense::D_BN - 1)/dense::D_BN), 1);
+    mul_mat_q8_0_dense<<<grid, dense::D_NT, dense::D_LDS_BYTES, stream>>>(x, y_q8, dst, (int) ne00, (int) nb01, (int) ne11, (int) s1);
+    CUDA_CHECK(cudaGetLastError());
+#else
+    GGML_UNUSED_VARS(x, y_q8, dst, ne00, ne01, ne11, nb01, s1, stream);
+    GGML_ABORT("HIP-only");
 #endif
 }
