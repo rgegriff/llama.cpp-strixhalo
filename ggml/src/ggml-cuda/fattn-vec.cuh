@@ -113,7 +113,10 @@ static __global__ void flash_attn_ext_vec(
     K += s13*sequence + s12*(head / gqa_ratio);
     V += s23*sequence + s22*(head / gqa_ratio);
 
-    const half * maskh  = bias_indexed || mask ? mask + s33*(sequence % ne33) + s32*(head % ne32) + s31*ic0 : nullptr;
+    // Keep the null check on mask also for bias_indexed (which always has a mask). With `bias_indexed || mask` here,
+    // clang 21 for gfx1151 emits the K and V row loads of the bias_indexed q8_0/q4_0 kernels two at a time with a wait
+    // after each, instead of 7-20 per clause: 823 vs 346 us for D=128, 24/8 heads, 32768 q8_0 keys, one query.
+    const half * maskh  = mask ? mask + s33*(sequence % ne33) + s32*(head % ne32) + s31*ic0 : nullptr;
 
     const float slope = get_alibi_slope(max_bias, head, n_head_log2, m0, m1);
 
