@@ -14,7 +14,11 @@
 // upper 16, so A = the 32 K rows as loaded gives the keys {2e} / {17 + 2e} and A = the halves exchanged gives {16 + 2e} / {1 + 2e}.
 // n_q between the template sizes {2, 4, 8, 16} is padded up: the padding columns use the last query's data and are never stored.
 // GGML_CUDA_FATTN_INKLING_SMALL=0 turns the path off; GGML_CUDA_FATTN_INKLING_SMALL_MIN_KV sets the shortest context it takes
-// (default 32768: below that the tile kernel is fine).
+// (default 32768).
+// GGML_CUDA_FATTN_INKLING_SMALL_SHORT=1 (default 0) also takes the contexts below that, from 256 keys up
+// (GGML_CUDA_FATTN_INKLING_SMALL_SHORT_MIN_KV): there the tile kernel converts all of K and V to f16 at every call and then
+// reads the copy once per query head. Below 32768 keys the split is then sized to the context (about 20 chunks of 64..512
+// keys): with 512-key chunks a sliding-window layer would run on 3 or 4 workgroups.
 
 #if defined(GGML_USE_HIP)
 
@@ -340,9 +344,12 @@ bool ggml_cuda_flash_attn_ext_inkling_smallbatch(ggml_backend_cuda_context & ctx
     memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
     memcpy(&softcap,  (const float *) dst->op_params + 2, sizeof(float));
 
+    static const bool short_kv     = fs_env("GGML_CUDA_FATTN_INKLING_SMALL_SHORT", 0) != 0;
+    static const int  short_min_kv = fs_env("GGML_CUDA_FATTN_INKLING_SMALL_SHORT_MIN_KV", 256);
     const int64_t n_kv = K->ne[1], n_q = Q->ne[1];
+    const int64_t n_kv_min = short_kv ? std::min(min_kv, short_min_kv) : min_kv;
     const bool shape_ok =
-        n_q >= 2 && n_q <= FS_NQ_MAX && n_kv >= min_kv && n_kv % FS_WAVE == 0 &&
+        n_q >= 2 && n_q <= FS_NQ_MAX && n_kv >= n_kv_min && n_kv % FS_WAVE == 0 &&
         Q->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && Q->ne[0] == FS_D && Q->ne[2] == FS_HQ && Q->ne[3] == 1 &&
         Q->nb[0] == 4 && Q->nb[1] % 16 == 0 && Q->nb[2] % 16 == 0 && (uintptr_t) Q->data % 16 == 0 &&
         K->ne[0] == FS_D && K->ne[2] == FS_HKV && K->ne[3] == 1 && V->ne[0] == FS_D && V->ne[1] == n_kv && V->ne[2] == FS_HKV &&
@@ -371,7 +378,11 @@ bool ggml_cuda_flash_attn_ext_inkling_smallbatch(ggml_backend_cuda_context & ctx
 
     // measured-best configurations (NOTES.md): n_q <= 8: 8 heads per block, chunk 512 (1024 at 262k); n_q 16: 4 heads per block
     const int nq_t  = n_q <= 2 ? 2 : n_q <= 4 ? 4 : n_q <= 8 ? 8 : 16;
-    const int chunk = nq_t <= 8 && n_kv >= 262144 ? 1024 : 512;
+    int chunk = nq_t <= 8 && n_kv >= 262144 ? 1024 : 512;
+    if (short_kv && n_kv < 32768) {
+        // short contexts: about 20 chunks (one workgroup each, or two at 16 queries), 64..512 keys per chunk
+        chunk = (int) std::min<int64_t>(512, std::max<int64_t>(64, (n_kv/20 + FS_WAVE - 1)/FS_WAVE*FS_WAVE));
+    }
     const int chunks = (int) ((n_kv + chunk - 1)/chunk);
     if (debug) fprintf(stderr, "inkling smallbatch: taken n_q %lld (template %d) n_kv %lld K %s chunk %d\n", (long long) n_q, nq_t, (long long) n_kv, ggml_type_name(K->type), chunk);
 
