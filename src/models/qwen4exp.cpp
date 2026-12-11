@@ -757,7 +757,7 @@ public:
         // the scatter mask shape follows n_kv
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
-        res &= n_group           == sel_group(params.cparams, params.ubatch);
+        res &= n_group           == sel_group(params.cparams, params.ubatch, idx->get_n_kv());
 
         return res;
     }
@@ -775,12 +775,20 @@ public:
     // the query tile of the flash attention kernels
     // every graph takes the lists, at any cache size: a graph of another shape replaces the reserved allocation, and
     // the growing graphs of a prompt then re-plan it at every ubatch
-    static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch) {
+    //
+    // LLAMA_KV_ROWS_DECODE_MIN_KV=<n>: below n cache cells the graphs with one list per token keep the n_kv-wide mask.
+    // the lists take two ops and an indirect attention kernel per layer, where those launches cost more than a dense
+    // pass over a small cache the mask is faster (measured on gfx1151: below about 8k cells). default 8192, 0: lists at any size
+    static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch, uint32_t n_kv) {
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
         }
         if (ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64) {
-            return 1;
+            static const uint32_t decode_min_kv = [] {
+                const char * env = getenv("LLAMA_KV_ROWS_DECODE_MIN_KV");
+                return env ? (uint32_t) std::max(0, atoi(env)) : 8192u;
+            }();
+            return n_kv >= decode_min_kv ? 1 : 0;
         }
         // a backend without a kernel for several queries per list keeps the n_kv-wide mask for prompts
         return cparams.fused_kv_rows_multi ? 8 : 0;
@@ -833,7 +841,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_new = mctx_hyb->get_n_kpool_new();
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
-    inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
+    inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch, inp->n_kv);
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);
