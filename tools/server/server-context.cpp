@@ -26,6 +26,9 @@
 #include "base64.hpp"
 
 #include <algorithm>
+#include <condition_variable>
+#include <cstring>
+#include <mutex>
 #include <cstddef>
 #include <cinttypes>
 #include <deque>
@@ -312,6 +315,10 @@ struct server_slot {
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
+
+    // the context checkpoint this prompt was restored from, until its first batch is queued
+    // the live state is that checkpoint's state, see LLAMA_SERVER_CKPT_KEEP_RESTORED
+    std::shared_ptr<const common_prompt_checkpoint> ckpt_restored;
     std::mt19937 spec_synth_rng;
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
@@ -1046,6 +1053,125 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
 //
 // server_context_impl (private implementation)
 //
+
+// context checkpoint switches, read once (see FORK.md)
+//  LLAMA_SERVER_CKPT_KEEP_RESTORED: 1 = a prompt that starts from a restored checkpoint keeps that checkpoint
+//      instead of saving the same state again; 2 = save it anyway and compare the bytes (debug)
+//  LLAMA_SERVER_CKPT_MERGE_NEAR=N: do not break the prompt at the last user message when a checkpoint
+//      lies at most N tokens before it
+//  LLAMA_SERVER_CKPT_BUF_POOL: 1 = checkpoint buffers come from a pool of recycled / pre-faulted buffers
+static int server_ckpt_env(const char * name) {
+    const char * e = getenv(name);
+    return e ? atoi(e) : 0;
+}
+
+static int server_ckpt_keep_restored() {
+    static const int v = server_ckpt_env("LLAMA_SERVER_CKPT_KEEP_RESTORED");
+    return v;
+}
+
+static int server_ckpt_merge_near() {
+    static const int v = server_ckpt_env("LLAMA_SERVER_CKPT_MERGE_NEAR");
+    return v;
+}
+
+// The target state of a context checkpoint is tens of MiB that are copied from the device into a new host
+// buffer, and most of the copy time is the kernel faulting in the pages of that buffer. The pool hands out
+// buffers whose pages are already mapped: the ones of erased checkpoints, and one spare that a helper thread
+// allocates and touches while the model runs. The contents are always overwritten by the caller.
+struct server_ckpt_buf_pool {
+    static bool enabled() {
+        static const bool v = server_ckpt_env("LLAMA_SERVER_CKPT_BUF_POOL") != 0;
+        return v;
+    }
+
+    // never destroyed: checkpoints may be released during static destruction
+    static server_ckpt_buf_pool & get() {
+        static server_ckpt_buf_pool * pool = new server_ckpt_buf_pool();
+        return *pool;
+    }
+
+    // a buffer of exactly this size, or an empty one
+    common_state_data take(size_t size) {
+        common_state_data res;
+        if (size < min_size) {
+            return res;
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        for (auto it = bufs.begin(); it != bufs.end(); ++it) {
+            if (it->size() == size) {
+                res = std::move(*it);
+                bufs.erase(it);
+                break;
+            }
+        }
+        return res;
+    }
+
+    void give(common_state_data && buf) {
+        if (buf.size() < min_size) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        if (bufs.size() < max_bufs) {
+            bufs.push_back(std::move(buf));
+        }
+    }
+
+    // make sure that a buffer of this size is, or soon will be, in the pool
+    void prepare(size_t size) {
+        if (size < min_size) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for (const auto & buf : bufs) {
+                if (buf.size() == size) {
+                    return;
+                }
+            }
+            if (bufs.size() >= max_bufs) {
+                return;
+            }
+            size_wanted = size;
+        }
+        cv.notify_one();
+    }
+
+private:
+    static constexpr size_t min_size = 1024 * 1024;
+    static constexpr size_t max_bufs = 3;
+
+    server_ckpt_buf_pool() {
+        std::thread([this]() { run(); }).detach();
+    }
+
+    void run() {
+        while (true) {
+            size_t size = 0;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                cv.wait(lock, [this]() { return size_wanted != 0; });
+                size = size_wanted;
+                size_wanted = 0;
+            }
+
+            common_state_data buf;
+            buf.resize(size); // not initialized
+            uint8_t * data = buf.data();
+            for (size_t i = 0; i < size; i += 4096) {
+                data[i] = 0;
+            }
+
+            give(std::move(buf));
+        }
+    }
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::vector<common_state_data> bufs;
+    size_t size_wanted = 0;
+};
 
 struct server_context_impl {
     friend struct server_context;
@@ -2708,22 +2834,38 @@ private:
         return true;
     }
 
+    // size of the last target checkpoint state, for LLAMA_SERVER_CKPT_BUF_POOL
+    size_t ckpt_size_tgt_last = 0;
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
 
+        // the checkpoint that the prompt was restored from: when the new checkpoint is taken at the same
+        // place, before anything was decoded, it would hold the same state
+        const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
+        std::shared_ptr<const common_prompt_checkpoint> kept;
+        if (server_ckpt_keep_restored() > 0 && slot.ckpt_restored &&
+                slot.ckpt_restored->n_tokens == n_tokens_new &&
+                slot.ckpt_restored->pos_min  == pos_min &&
+                slot.ckpt_restored->pos_max  == pos_max) {
+            kept = slot.ckpt_restored;
+        }
+        // only the first batch of a prompt starts from the restored state
+        slot.ckpt_restored.reset();
+
         // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
         // before the last min-step tokens, only the newest checkpoint of every min-step span is kept
         {
-            const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
 
             int64_t next = n_tokens_new;
             for (auto it = slot.prompt.checkpoints.end(); it != slot.prompt.checkpoints.begin(); ) {
                 --it;
                 const auto & cur = **it;
 
+                // a kept checkpoint stands for the one this task would have created
                 const bool keep =
-                    cur.id_task == id_task ||
+                    cur.id_task == id_task || it->get() == kept.get() ||
                     it == slot.prompt.checkpoints.begin() ||
                     cur.n_tokens + params_base.checkpoint_min_step >= n_tokens_new ||
                     cur.n_tokens + params_base.checkpoint_min_step <= next;
@@ -2750,9 +2892,30 @@ private:
             slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
         }
 
+        // keep the restored checkpoint: move it to the end of the list, where the new one would go
+        if (kept && server_ckpt_keep_restored() == 1) {
+            bool found = false;
+            for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
+                if (it->get() == kept.get()) {
+                    found = true;
+                    it = slot.prompt.checkpoints.erase(it);
+                } else if ((*it)->n_tokens == n_tokens_new) {
+                    it = slot.prompt.checkpoints.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (found) {
+                SLT_TRC(slot, "kept the restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                        kept->pos_min, kept->pos_max, kept->n_tokens, (float) kept->size() / 1024 / 1024);
+                slot.prompt.checkpoints.push_back(std::move(kept));
+                return;
+            }
+            // it was evicted above
+        }
+
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
         {
-            const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
             for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
                 if ((*it)->n_tokens == n_tokens_new) {
                     SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", (*it)->n_tokens);
@@ -2763,7 +2926,17 @@ private:
             }
         }
 
-        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        std::shared_ptr<common_prompt_checkpoint> ckpt;
+        if (server_ckpt_buf_pool::enabled()) {
+            // the target buffer of an erased checkpoint goes back to the pool
+            ckpt = std::shared_ptr<common_prompt_checkpoint>(new common_prompt_checkpoint(), [](common_prompt_checkpoint * p) {
+                server_ckpt_buf_pool::get().give(std::move(p->data_tgt));
+                delete p;
+            });
+            ckpt->data_tgt = server_ckpt_buf_pool::get().take(ckpt_size_tgt_last);
+        } else {
+            ckpt = std::make_shared<common_prompt_checkpoint>();
+        }
         auto & cur = *ckpt;
 
         cur.id_task = id_task;
@@ -2773,10 +2946,37 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
+        const int64_t t_ck0 = ggml_time_us();
+        if (pass_timing()) {
+            llama_synchronize(ctx_tgt);
+        }
+        const int64_t t_ck1 = ggml_time_us();
         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        const int64_t t_ck2 = ggml_time_us();
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+        if (pass_timing()) {
+            SLT_INF(slot, "checkpoint timing: wait for the target %.2f ms, target %.2f ms (%.3f MiB), draft %.2f ms (%.3f MiB + %.3f MiB)\n",
+                    (t_ck1 - t_ck0) / 1e3, (t_ck2 - t_ck1) / 1e3, cur.data_tgt.size() / 1048576.0,
+                    (ggml_time_us() - t_ck2) / 1e3, cur.data_dft.size() / 1048576.0, cur.data_spec.size() / 1048576.0);
+        }
+
+        if (server_ckpt_buf_pool::enabled()) {
+            // have a mapped buffer ready for the next checkpoint
+            ckpt_size_tgt_last = cur.data_tgt.size();
+            server_ckpt_buf_pool::get().prepare(ckpt_size_tgt_last);
+        }
+
+        if (kept) {
+            // LLAMA_SERVER_CKPT_KEEP_RESTORED=2: the state that was saved again must be the restored one
+            const bool same =
+                kept->data_tgt.size()  == cur.data_tgt.size()  && memcmp(kept->data_tgt.data(),  cur.data_tgt.data(),  cur.data_tgt.size())  == 0 &&
+                kept->data_dft.size()  == cur.data_dft.size()  && memcmp(kept->data_dft.data(),  cur.data_dft.data(),  cur.data_dft.size())  == 0 &&
+                kept->data_spec.size() == cur.data_spec.size() && memcmp(kept->data_spec.data(), cur.data_spec.data(), cur.data_spec.size()) == 0;
+            SLT_INF(slot, "checkpoint saved again at n_tokens = %" PRId64 " is %s the restored one\n",
+                    cur.n_tokens, same ? "identical to" : "DIFFERENT from");
+        }
 
         slot.prompt.checkpoints.push_back(std::move(ckpt));
 
@@ -4025,6 +4225,7 @@ private:
                         slot.stats.update_prompt_start();
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
+                        slot.ckpt_restored.reset();
 
                         SLT_TRC(slot, "new prompt, n_ctx_slot = %d, n_keep = %d, task.n_tokens = %d\n",
                                 slot.n_ctx, slot.task->params.n_keep, slot.task->n_tokens());
@@ -4269,6 +4470,8 @@ private:
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
 
+                                        slot.ckpt_restored = reuse.ckpt;
+
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
                                     }
                                 }
@@ -4489,7 +4692,17 @@ private:
                             const auto & checkpoints = slot.prompt.checkpoints;
 
                             if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
-                                break;
+                                // LLAMA_SERVER_CKPT_MERGE_NEAR: a checkpoint a few tokens before this one serves an edit
+                                // of the last message nearly as well, and the break costs a pass and a state copy
+                                bool has_near = false;
+                                if (server_ckpt_merge_near() > 0) {
+                                    for (const auto & ckpt : checkpoints) {
+                                        has_near = has_near || (ckpt->n_tokens <= pos && pos - ckpt->n_tokens <= server_ckpt_merge_near());
+                                    }
+                                }
+                                if (!has_near) {
+                                    break;
+                                }
                             }
                         }
 
@@ -4640,6 +4853,13 @@ private:
         return true;
     }
 
+    // LLAMA_SERVER_PASS_TIMING: 1 = log the host time of each pass, 2 = also synchronize after every pass,
+    // so the device time is attributed to the pass that queued it (changes the timing it measures)
+    static int pass_timing() {
+        static const int v = [] { const char * e = getenv("LLAMA_SERVER_PASS_TIMING"); return e ? atoi(e) : 0; }();
+        return v;
+    }
+
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
     bool decode(int32_t & n_batch, int32_t off) {
@@ -4675,12 +4895,16 @@ private:
 
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
+        // LLAMA_SERVER_PASS_TIMING=1: one line per decoded batch (target enqueue, sync, draft mirror), and per checkpoint
+        int64_t t_pass[3] = { ggml_time_us(), 0, 0 };
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
-            if (ret == 0 && has_output) {
+            t_pass[1] = ggml_time_us();
+            if (ret == 0 && (has_output || pass_timing() > 1)) {
                 llama_synchronize(ctx_tgt);
             }
+            t_pass[2] = ggml_time_us();
         });
 
         if (ret != 0) {
@@ -4745,12 +4969,24 @@ private:
                 ok = common_speculative_process(spec.get(), batch.view);
             });
 
+            if (pass_timing() > 1 && ctx_dft != nullptr) {
+                // attribute the draft's device time to the draft
+                llama_synchronize(ctx_dft);
+            }
+
             if (!ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");
 
                 // TODO: handle error
                 throw std::runtime_error("failed to process speculative batch");
             }
+        }
+
+        if (pass_timing()) {
+            const int64_t t_end = ggml_time_us();
+            SRV_INF("pass timing: n_tokens = %d, has_output = %d: target %.2f ms, sync %.2f ms, draft mirror %.2f ms\n",
+                    (int) batch.view.size(), has_output ? 1 : 0,
+                    (t_pass[1] - t_pass[0]) / 1e3, (t_pass[2] - t_pass[1]) / 1e3, (t_end - t_pass[2]) / 1e3);
         }
 
         // handle `n_cmpl > 1` tasks - when the main prompt is processed, activate all child tasks too
