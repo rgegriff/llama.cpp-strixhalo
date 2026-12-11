@@ -35,6 +35,7 @@
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/internal-ops.cuh"
 #include "ggml-cuda/mmf.cuh"
+#include "ggml-cuda/mmf-bf16-wmma.cuh"
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvf.cuh"
@@ -2352,6 +2353,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     if (ggml_cuda_inkling_f32_gemm(ctx, src0, src1, dst)) {
         return false; // no weight scale applied in-kernel
+    }
+    if (ggml_cuda_mul_mat_bf16_wmma(ctx, src0, src1, dst)) {
+        return false;
     }
 
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
