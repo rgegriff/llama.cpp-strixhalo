@@ -2126,6 +2126,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    // LLAMA_UBATCH_TIMING=1: one line per ubatch with the host time of each phase (the compute is only enqueued)
+    static const bool ubatch_timing = [] { const char * e = getenv("LLAMA_UBATCH_TIMING"); return e && atoi(e) != 0; }();
+    const int64_t t_ub0 = ubatch_timing ? ggml_time_us() : 0;
+    int64_t t_ub_build = 0, t_ub_alloc = 0;
+    bool    ub_reused  = false;
+
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
 
@@ -2135,6 +2141,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
+        ub_reused = true;
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
@@ -2155,6 +2162,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+        if (ubatch_timing) {
+            t_ub_build = ggml_time_us();
+        }
 
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
@@ -2173,7 +2183,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         gf_res_prev_active = res;
+        if (ubatch_timing) {
+            t_ub_alloc = ggml_time_us();
+        }
     }
+
+    const int64_t t_ub1 = ubatch_timing ? ggml_time_us() : 0;
 
     // set the input data for the input tensors
     {
@@ -2189,7 +2204,20 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    const int64_t t_ub2 = ubatch_timing ? ggml_time_us() : 0;
+
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+
+    if (ubatch_timing) {
+        const int64_t t_ub3 = ggml_time_us();
+        LLAMA_LOG_INFO("%s: timing: %s n_tokens = %u, nodes = %d, %s: prep %.2f ms, build %.2f ms, alloc %.2f ms, set_inputs %.2f ms, compute (enqueue) %.2f ms\n",
+                __func__, model.arch_name().c_str(), ubatch.n_tokens, ggml_graph_n_nodes(res->get_gf()),
+                ub_reused ? "reused" : "rebuilt",
+                ub_reused ? (t_ub1 - t_ub0) / 1e3 : 0.0,
+                ub_reused ? 0.0 : (t_ub_build - t_ub0) / 1e3,
+                ub_reused ? 0.0 : (t_ub_alloc - t_ub_build) / 1e3,
+                (t_ub2 - t_ub1) / 1e3, (t_ub3 - t_ub2) / 1e3);
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
