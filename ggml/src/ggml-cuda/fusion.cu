@@ -2566,7 +2566,20 @@ static void ggml_cuda_gather_gdn_prologue(ggml_cgraph * cgraph, int gdn_idx, ggm
     }
 }
 
+// GGML_CUDA_INKLING2_FUSION=0 turns off the Inkling 2 chains only (short conv, loop controller, depth mix, L2 clip,
+// SiTU, relative-position bias), so one build can be measured with and without them.
+static bool ggml_cuda_inkling2_fusion_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_INKLING2_FUSION");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (!ggml_cuda_inkling2_fusion_enabled()) {
+        return 0;
+    }
     switch (cgraph->nodes[i]->op) {
         case GGML_OP_CONCAT:
             if (int n = ggml_cuda_try_fuse_short_conv(cuda_ctx, cgraph, i)) {
