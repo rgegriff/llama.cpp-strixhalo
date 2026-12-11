@@ -42,6 +42,12 @@ struct fattn_bias_indexed {
     __device__ float add(float mask, int query, int key) const {
         return add_bin(mask, query, bias_idxs[query*n_keys + key]);
     }
+
+    // the bias of the head that is head_offset after the head of for_head(): the heads of a query share its indices
+    __device__ float add_head(float mask, int query, int key, int head_offset) const {
+        const int bin = bias_idxs[query*n_keys + key];
+        return bin >= 0 && bin < n_bins ? mask + bias[query*query_stride + head_offset*n_bins + bin] : mask;
+    }
 };
 
 // ggml-cpu returns zero for the 0/0 of a fully masked query.
