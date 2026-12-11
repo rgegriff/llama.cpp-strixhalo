@@ -1011,6 +1011,12 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaFree(q8_1_cache.buf));
     }
+    for (auto & e : fattn_flags_cache.entries) {
+        if (e.buf != nullptr) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaFree(e.buf));
+        }
+    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -1067,6 +1073,61 @@ char * ggml_backend_cuda_context::q8_1_cache_get(const ggml_tensor * src1, const
     memcpy(c.ne, src1->ne, sizeof(c.ne));
     memcpy(c.nb, src1->nb, sizeof(c.nb));
     return c.buf;
+}
+
+uint8_t * ggml_backend_cuda_context::fattn_flags_cache_get(const ggml_tensor * mask, const ggml_tensor * idx, const int64_t n_q, const int kind,
+        const size_t size, bool & hit) {
+    hit = false;
+    // stream 0 only: inside a concurrent region another stream could still be reading an entry that is reused here
+    if (size > fattn_flags_cache_t::buf_size || curr_stream_no != 0 || mask->data == nullptr || idx->data == nullptr) {
+        return nullptr;
+    }
+
+    fattn_flags_cache_t & c = fattn_flags_cache;
+
+    for (auto & e : c.entries) {
+        if (e.valid && e.mask_data == mask->data && e.idx_data == idx->data && e.n_q == n_q && e.kind == kind &&
+                memcmp(e.mask_ne, mask->ne, sizeof(e.mask_ne)) == 0 && memcmp(e.mask_nb, mask->nb, sizeof(e.mask_nb)) == 0 &&
+                memcmp(e.idx_ne, idx->ne, sizeof(e.idx_ne)) == 0 && memcmp(e.idx_nb, idx->nb, sizeof(e.idx_nb)) == 0) {
+            hit = true;
+            return e.buf;
+        }
+    }
+
+    // take an invalid entry, else the oldest: the kernels that read it are already in front of the new scan on the stream
+    fattn_flags_cache_t::entry * e = nullptr;
+    for (auto & cand : c.entries) {
+        if (!cand.valid) {
+            e = &cand;
+            break;
+        }
+    }
+    if (e == nullptr) {
+        e = &c.entries[c.next];
+        c.next = (c.next + 1) % fattn_flags_cache_t::n_entries;
+    }
+
+    if (e->buf == nullptr) {
+        void * ptr = nullptr;
+        if (ggml_cuda_device_malloc(&ptr, fattn_flags_cache_t::buf_size, device) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return nullptr;
+        }
+        e->buf = (uint8_t *) ptr;
+    }
+
+    e->valid       = true;
+    e->mask_data   = mask->data;
+    e->idx_data    = idx->data;
+    e->mask_nbytes = ggml_nbytes(mask);
+    e->idx_nbytes  = ggml_nbytes(idx);
+    e->n_q         = n_q;
+    e->kind        = kind;
+    memcpy(e->mask_ne, mask->ne, sizeof(e->mask_ne));
+    memcpy(e->mask_nb, mask->nb, sizeof(e->mask_nb));
+    memcpy(e->idx_ne, idx->ne, sizeof(e->idx_ne));
+    memcpy(e->idx_nb, idx->nb, sizeof(e->idx_nb));
+    return e->buf;
 }
 
 // cuda buffer
@@ -3606,6 +3667,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         if (!use_cuda_graph || cuda_graph_update_required) {
             // the tensors were written since the last evaluation
             cuda_ctx->q8_1_cache.valid = false;
+            cuda_ctx->fattn_flags_cache_reset();
 
             if (ggml_cuda_get_op_stats().enabled) {
                 std::lock_guard<std::mutex> lock(ggml_cuda_get_op_stats().mutex);
@@ -3776,6 +3838,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     }
                     for (int k = i; k <= i + nodes_to_skip; ++k) {
                         cuda_ctx->q8_1_cache_written(cgraph->nodes[k]);
+                        cuda_ctx->fattn_flags_cache_written(cgraph->nodes[k]);
                     }
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
@@ -3810,6 +3873,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_ASSERT(ok);
 
                 cuda_ctx->q8_1_cache_written(node);
+                cuda_ctx->fattn_flags_cache_written(node);
 
                 if (op_stats.enabled) {
                     op_stats.add_op(node, op_time_us(), op_kernels());

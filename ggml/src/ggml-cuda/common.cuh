@@ -1604,6 +1604,62 @@ struct ggml_backend_cuda_context {
             q8_1_cache.valid = false;
         }
     }
+
+    // The per-tile flags of the Inkling prefill attention kernels (fattn-inkling-prefill.cu): a scan of the mask and the
+    // relative-position index tensor, which every attention layer of a graph reads. With
+    // GGML_CUDA_FATTN_INKLING_PREFILL_FLAGS_CACHE=1 the first call of a graph evaluation scans into one of these buffers
+    // and the later calls with the same two tensors use it.
+    // Why this is safe with captured graphs: an entry is only looked up while ops are dispatched (direct evaluation or
+    // capture), every such evaluation starts with all entries invalid (fattn_flags_cache_reset), and a hit means the scan
+    // kernel was enqueued earlier in this evaluation on the same stream. A captured graph therefore holds the scan
+    // followed by its users, and a replay runs the scan again on that evaluation's inputs. The buffers are allocated once
+    // and never moved or freed before the context is, because captured graphs refer to them; a scan that does not fit is
+    // not cached. A node that writes into either tensor invalidates the entry (fattn_flags_cache_written).
+    struct fattn_flags_cache_t {
+        static constexpr size_t buf_size  = 2 * 1024 * 1024; // 131072 keys x 1024 queries need 128 KiB
+        static constexpr int    n_entries = 4;               // full-attention and sliding-window layers use different tensors
+
+        struct entry {
+            uint8_t * buf   = nullptr;
+            bool      valid = false;
+
+            const void * mask_data = nullptr, * idx_data = nullptr;
+            size_t       mask_nbytes = 0, idx_nbytes = 0;
+            int64_t      mask_ne[GGML_MAX_DIMS] = {}, idx_ne[GGML_MAX_DIMS] = {};
+            size_t       mask_nb[GGML_MAX_DIMS] = {}, idx_nb[GGML_MAX_DIMS] = {};
+            int64_t      n_q  = 0;
+            int          kind = 0;
+        } entries[n_entries];
+        int next = 0;
+    } fattn_flags_cache;
+
+    // The buffer for the flags (size bytes) of (mask, idx, n_q, kind), nullptr when they are not cached.
+    // hit: the buffer already holds them, otherwise the caller launches the scan into it.
+    uint8_t * fattn_flags_cache_get(const ggml_tensor * mask, const ggml_tensor * idx, int64_t n_q, int kind, size_t size, bool & hit);
+
+    void fattn_flags_cache_reset() {
+        for (auto & e : fattn_flags_cache.entries) {
+            e.valid = false;
+        }
+        fattn_flags_cache.next = 0;
+    }
+
+    void fattn_flags_cache_written(const ggml_tensor * node) {
+        if (node->data == nullptr) {
+            return;
+        }
+        const char * n0 = (const char *) node->data;
+        const char * n1 = n0 + ggml_nbytes(node);
+        for (auto & e : fattn_flags_cache.entries) {
+            if (!e.valid) {
+                continue;
+            }
+            const char * m0 = (const char *) e.mask_data, * i0 = (const char *) e.idx_data;
+            if ((n0 < m0 + e.mask_nbytes && m0 < n1) || (n0 < i0 + e.idx_nbytes && i0 < n1)) {
+                e.valid = false;
+            }
+        }
+    }
 };
 
 struct ggml_cuda_mm_fusion_args_host {
