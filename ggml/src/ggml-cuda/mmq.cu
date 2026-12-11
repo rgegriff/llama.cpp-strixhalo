@@ -321,6 +321,12 @@ void ggml_cuda_mul_mat_q(
             CUDA_CHECK(cudaGetLastError());
         }
 
+        if (!use_native_fp4 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 && src0->nb[1] % 8 == 0 && (uintptr_t) src0_d % 8 == 0 &&
+                ggml_cuda_mmq_inkling_q8_dense_applies(src0->type, cc, ne00, ne01, ne11, prec_src1, fusion != nullptr)) {
+            ggml_cuda_mmq_inkling_q8_dense((const char *) src0_d, src1_q8_1.get(), dst_d, ne00, ne01, ne11, src0->nb[1], s1, stream);
+            return;
+        }
+
         // Stride depends on quantization format
         const int64_t s12 = use_native_fp4 ?
                                 ne11 * ne10_padded * sizeof(block_fp4_mmq) / (QK_FP4_MMQ * sizeof(int)) :
