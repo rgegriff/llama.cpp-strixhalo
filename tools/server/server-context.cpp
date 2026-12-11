@@ -5179,6 +5179,13 @@ private:
 
                 GGML_ASSERT(accepted.size() >= 1);
 
+                // LLAMA_DSPARK_TOPK_LOG verify line: accepted count, draft size, the target's token after the accepted prefix
+                if (!slot.spec_is_replay) {
+                    if (FILE * f = common_speculative_dspark_topk_log()) {
+                        std::fprintf(f, "V %zu %zu %d\n", accepted.size() - 1, slot.spec_draft.size(), (int) accepted.back());
+                    }
+                }
+
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
                 // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
