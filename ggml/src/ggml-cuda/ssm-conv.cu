@@ -2,6 +2,8 @@
 #include "ssm-conv.cuh"
 #include "unary.cuh"
 
+#include <cstdlib>
+
 template <bool apply_silu, size_t split_d_inner, size_t d_conv>
 static __global__ void ssm_conv_f32(const float * src0_ptr, const float * src1_ptr,
                                     const float * bias_ptr,
@@ -191,6 +193,93 @@ static __global__ void ssm_conv_state_f32(const ggml_cuda_ssm_conv_state args, c
     }
 }
 
+// ssm_conv_state_f32 for more than split_n_t tokens: a block takes split_n_t tokens of its channels, loads the
+// d_conv - 1 + split_n_t columns it needs into registers and stores its outputs, the same sums in the same order.
+// Only the blocks of the first chunk read the window, and they also store the last n_dst columns (read from x in
+// place), so a thread still reads the window of its channel before it stores and the store may be the state itself.
+template <size_t split_d_inner, size_t d_conv, int64_t split_n_t>
+static __global__ void ssm_conv_state_long_token_f32(const ggml_cuda_ssm_conv_state args, const float * __restrict__ w_ptr,
+                                                     const int src1_nb1, float * __restrict__ dst, const int dst_nb1,
+                                                     const int dst_nb2, const int64_t n_t) {
+    const int tid  = threadIdx.x;
+    const int bidx = blockIdx.x;
+    const int bidy = blockIdx.y;
+    const int bidz = blockIdx.z;
+
+    const int64_t c = (int64_t) bidy * split_d_inner + tid;
+
+    const int stride_w = src1_nb1 / sizeof(float);
+    const int stride_y = dst_nb1 / sizeof(float);
+
+    const float * w_block = w_ptr + bidy * split_d_inner * stride_w;
+    const float * s_seq   = args.state + bidx * args.state_ss + c * args.state_sc;
+    const float * x_seq   = args.x + bidx * args.x_ss + c;
+
+    const int64_t i0        = (int64_t) bidz * split_n_t;
+    const int64_t local_n_t = min(split_n_t, n_t - i0);
+    float *       y_block   = (float *) ((char *) dst + bidx * dst_nb2) + i0 * stride_y + bidy * split_d_inner;
+
+    float w[d_conv];
+#pragma unroll
+    for (size_t j = 0; j < d_conv; j++) {
+        w[j] = w_block[tid * stride_w + j];
+    }
+
+    // column k of [window | x]
+    float win[d_conv - 1] = { 0.0f };
+    if (bidz == 0) {
+#pragma unroll
+        for (size_t j = 0; j < d_conv - 1; j++) {
+            const int64_t jc = args.cols ? args.cols[bidx * args.cols_ss + j] : j;
+            win[j] = s_seq[jc * args.state_sj];
+        }
+    }
+    const auto col = [&](const int64_t k) -> float {
+        return k < (int64_t) d_conv - 1 ? win[k] : x_seq[(k - ((int64_t) d_conv - 1)) * args.x_st];
+    };
+
+    float x[d_conv - 1 + split_n_t];
+#pragma unroll
+    for (int64_t k = 0; k < (int64_t) d_conv - 1 + split_n_t; k++) {
+        x[k] = k < (int64_t) d_conv - 1 + local_n_t ? col(i0 + k) : 0.0f;
+    }
+
+    const float b = 0.0f;
+
+#pragma unroll
+    for (int64_t i = 0; i < split_n_t; i++) {
+        if (i < local_n_t) {
+            float sumf = 0.0f;
+#pragma unroll
+            for (size_t j = 0; j < d_conv; j++) {
+                sumf += x[i + j] * w[j];
+            }
+            sumf += b;
+            y_block[i * stride_y + tid] = ggml_cuda_op_silu_single(sumf);
+        }
+    }
+
+    if (bidz != 0) {
+        return;
+    }
+
+    float *       store = args.store + bidx * args.store_ss + c * args.store_sc;
+    const int64_t first = (int64_t) d_conv - 1 + n_t - args.n_dst;
+    for (int64_t k = 0; k < args.n_dst; k++) {
+        store[k * args.store_sj] = col(first + k);
+    }
+}
+
+// GGML_CUDA_SSM_CONV_STATE_LONG=0: the fused conv state takes at most 32 tokens (decode and drafts), a prompt batch
+// builds the concat and runs ssm_conv on it
+int64_t ggml_cuda_ssm_conv_state_max_tokens() {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_SSM_CONV_STATE_LONG");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return enabled ? INT32_MAX : 32;
+}
+
 void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cuda_ssm_conv_state & args, const ggml_tensor * conv_w, ggml_tensor * silu_dst) {
     const int64_t nc  = conv_w->ne[0];
     const int64_t nr  = silu_dst->ne[0];
@@ -199,10 +288,20 @@ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cud
 
     const int threads = 128;
 
-    GGML_ASSERT(nc == 4 && n_t <= 32 && nr % threads == 0);
+    GGML_ASSERT(nc == 4 && n_t <= ggml_cuda_ssm_conv_state_max_tokens() && nr % threads == 0);
     GGML_ASSERT(args.n_dst >= 1 && args.n_dst <= nc - 1 + n_t);
     GGML_ASSERT(conv_w->type == GGML_TYPE_F32 && conv_w->nb[0] == sizeof(float));
     GGML_ASSERT(silu_dst->type == GGML_TYPE_F32 && silu_dst->nb[0] == sizeof(float));
+
+    if (n_t > 32) {
+        constexpr int64_t split_n_t = 32;
+        const dim3 blocks(n_s, nr / threads, (n_t + split_n_t - 1) / split_n_t);
+        ssm_conv_state_long_token_f32<threads, 4, split_n_t><<<blocks, threads, 0, ctx.stream()>>>(
+            args, (const float *) conv_w->data, (int) conv_w->nb[1],
+            (float *) silu_dst->data, (int) silu_dst->nb[1], (int) silu_dst->nb[2], n_t);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
 
     const dim3 blocks(n_s, nr / threads, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, ctx.stream());

@@ -16953,7 +16953,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
-    // conv state + store + ssm_conv + silu fusion; with 40 tokens it is not fused
+    // conv state + store + ssm_conv + silu fusion; above 32 tokens the kernel that splits the tokens takes it
     for (bool keep : { true, false }) {
         test_cases.emplace_back(new test_ssm_conv_state(1024,  1, 1, true, keep));
         test_cases.emplace_back(new test_ssm_conv_state(1024,  4, 1, true, keep));
@@ -16967,6 +16967,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_ssm_conv_state(10240, 1, 1, false, false));
     test_cases.emplace_back(new test_ssm_conv_state(256,   3, 5, false, false));
+    // prompt batches: the fused kernel splits the tokens into chunks of 32
+    test_cases.emplace_back(new test_ssm_conv_state(1024,  33, 2, false, false));
+    test_cases.emplace_back(new test_ssm_conv_state(1024,  95, 1, false, false));
+    test_cases.emplace_back(new test_ssm_conv_state(8192, 512, 1, false, false)); // Qwen4-35B-A3B prompt
+    test_cases.emplace_back(new test_ssm_conv_state(1024, 512, 2, true,  false));
 
     // gdn + its inputs + the stores fusion; with replay and 5 tokens, or without it and 65 tokens, it is not fused
     test_cases.emplace_back(new test_gdn_prologue(2,  2,  4, 1, true,  true,  false));
