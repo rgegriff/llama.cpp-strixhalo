@@ -646,6 +646,7 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
 // GGML_CUDA_FATTN_ROWS_WMMA: 0 = not supported (the caller keeps the dense mask), 1 = default,
 //                            2 = MMA kernel for all shapes (no vec kernel for single queries),
 //                            3 = lists with a single query only (prompts keep the dense mask),
+//                            4 = default without the tile kernel for single queries on f16 K/V (vec kernel)
 static int ggml_cuda_fattn_rows_wmma_mode() {
     static const int mode = [] {
         const char * env = getenv("GGML_CUDA_FATTN_ROWS_WMMA");
@@ -670,6 +671,16 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_kv_rows_wmma(const ggml
     const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 && Q->ne[1] == 1 &&
         K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
         ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
+    // f16 K/V with 8 Q heads per K/V head: the tile kernel reads the listed rows once for the 8 heads
+    float max_bias = 0.0f;
+    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
+    const bool tile_rows = n_kv % FATTN_KQ_STRIDE == 0 && Q->ne[1] == 1 && max_bias == 0.0f &&
+        K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 && (Q->ne[2] / K->ne[2]) % 8 == 0 &&
+        ggml_cuda_flash_attn_ext_tile_may_use_kv_rows(Q->ne[0], V->ne[0]);
+    if (tile_rows && mode != 2 && mode != 4) {
+        return BEST_FATTN_KERNEL_TILE;
+    }
+
     if (vec_rows && mode != 2) {
         return BEST_FATTN_KERNEL_VEC;
     }
