@@ -1,0 +1,282 @@
+# Patch series of this fork
+
+Base: upstream `42db93ea2`. The fork is 39 commits in 13 series, ordered so that the generic, low-risk changes come
+first and each feature series can be dropped or replaced on its own when upstream absorbs it. Titles follow
+upstream's `<module> : <title>` / `CUDA: ...` / `HIP: ...` style. FORK.md has the full table of runtime switches.
+
+How to use this when upstream moves:
+
+- Rebase series by series (`git rebase --onto <new-base> <first commit of the series>^ <last commit>` into a scratch
+  branch, or a todo list through `GIT_SEQUENCE_EDITOR`). A series that upstream absorbed is dropped whole; the
+  commits after it do not depend on it unless the table below says so.
+- The two documentation commits at the end (docs, kernel-research) touch no code and never conflict with upstream.
+- "depends on" was checked with `git merge-tree`: every series applies alone onto the base and the stack applies
+  with it dropped, except the pairs listed, where the conflict is two insertions on adjacent lines (resolve by
+  keeping the surviving side) or, for 6 on 5, the shared declarations.
+- Every switch that is off by default leaves upstream's code path unchanged, so turning all of them off (and the
+  default-on ones to `0`) is the way to tell a fork bug from an upstream bug.
+
+| # | series | commits | depends on |
+|---|---|---|---|
+| 0 | upstream backport: `CUDA: pad` | 1 | - |
+| 1 | tests | 5 | - |
+| 2 | profiling tools | 4 | - |
+| 3 | RDNA 3.5 changes for any model | 4 | 2 (textual: the Q8_1 cache invalidation sits next to the op-stats hooks in `ggml-cuda.cu`) |
+| 4 | Inkling 2 fusions and glue kernels | 3 | - |
+| 5 | Inkling 2 decode and verify attention | 4 | - |
+| 6 | Inkling 2 prefill attention | 4 | 5 (shared `fattn-inkling.cuh` declarations and dispatch lines in `fattn.cu`); 3 (textual: the flags cache sits next to the Q8_1 cache in `common.cuh` / `ggml-cuda.cu`) |
+| 7 | MoE and dense matmuls on RDNA 3.5 | 2 | - |
+| 8 | KV cache | 1 | - |
+| 9 | speculative decoding | 4 | 8 (textual: adjacent lines in `tests/CMakeLists.txt`) |
+| 10 | server context checkpoints | 1 | - |
+| 11 | K/V row lists on AMD (qwen4exp QSA) | 4 | - |
+| 12 | docs (FORK.md, FORK-QSA.md, this file) | 1 | all |
+| 13 | kernel-research (out of tree) | 1 | - |
+
+## 0. Upstream backport
+
+- `CUDA: pad: one thread per element for rows narrower than a block` (author realugbun, kept)
+
+A flat grid for non-circular pads of rows narrower than half a block. Drop it when upstream has it.
+
+## 1. Tests
+
+- `tests : add test-flash-attn-indexed-bias`
+- `tests : test-backend-ops: FLASH_ATTN_EXT cases at Inkling 2 Mini shapes`
+- `tests : test-backend-ops: MUL_MAT and MUL_MAT_ID cases at Inkling 2 Mini shapes`
+- `tests : test-backend-ops: MUL_MAT_VEC_SHARED`
+- `tests : test-backend-ops: K/V row list attention at qwen4exp QSA shapes`
+
+Only ggml API, no fork code: they pass on upstream's kernels and are what every later series is checked with. Put first
+so that a feature series can be dropped without losing its tests.
+
+Switches: `FA_PERF_INDEXED_BIAS=1|2|3` (perf cases: add an indexed bias; 2 causal mask + banded indices; 3 the
+model's 1025 bins), `TEST_INDEXED_BIAS_DUMP=<file>`, `TEST_INDEXED_BIAS_REPLAY=<n>`; three random cases of
+test-flash-attn-indexed-bias only run with `GGML_CUDA_FATTN_INKLING_SMALL_SHORT` set.
+
+Upstreamability gaps: test-flash-attn-indexed-bias is a standalone test next to test-backend-ops; upstream would want
+its shapes as `test_flash_attn_ext_bias_indexed` cases (the cache layout through a permute, GQA 24/8, one sequence)
+rather than a new binary, and no environment variables in tests. The perf cases are shaped after one model.
+
+## 2. Profiling tools
+
+- `CUDA: op statistics and step timing for profiling (GGML_CUDA_OP_STATS, GGML_CUDA_STEP_TIMING)`
+- `CUDA: MUL_MAT_ID routing statistics (GGML_CUDA_MMID_ROUTE_STATS)`
+- `llama : per-ubatch phase timing (LLAMA_UBATCH_TIMING)`
+- `speculative : include the time of process() in the stats line`
+
+All off by default (the speculative one only adds a field to an existing log line). `GGML_CUDA_OP_STATS=1|2`,
+`_SHAPES`, `_TRACE=<n>`, `_SKIP=<n>`; `GGML_CUDA_STEP_TIMING=1`; `GGML_CUDA_MMID_ROUTE_STATS=1`; `LLAMA_UBATCH_TIMING=1`.
+No tests (logging only).
+
+Upstreamability gaps: upstream leaves per-op profiling to external tools (rocprof, nsys); a per-op profiler in the dispatch loop of `ggml-cuda.cu` (a few hundred lines, a `std::map` and a mutex)
+would need a case that external tools cannot make. Kernel counting under capture is HIP-only. Most likely kept
+out of tree for good; the hooks in `ggml_cuda_graph_evaluate_and_capture` are where rebases conflict.
+
+## 3. RDNA 3.5 changes for any model
+
+- `HIP: mmq: 16-column tiles for MUL_MAT_ID on RDNA3.5` (no switch)
+- `HIP: mmvq: Q8_0 MUL_MAT_ID on MMQ from 4 tokens on RDNA3.5` (`GGML_CUDA_MMID_Q8_MMQ_MIN`, default 4)
+- `CUDA: mmvq: quantize activations shared by consecutive products once` (`GGML_CUDA_MMVQ_Q8_CACHE`, default on)
+- `HIP: fattn-vec: keep the null check of the mask pointer with an indexed bias` (no switch)
+
+Tests: `-o MUL_MAT_ID`, `-o MUL_MAT_VEC_SHARED`, `perf -o FLASH_ATTN_EXT` with `FA_PERF_INDEXED_BIAS=1` (see the
+commit). All four are bit-identical to upstream except the MMQ crossover (a different kernel for 4..8 tokens).
+
+Upstreamability gaps: closest to upstreamable of all series. Upstream tunes crossovers in tables, not env switches
+(`get_mmvq_mmid_max_batch` per architecture, e.g. #34209 for RDNA2), so the Q8_0 crossover would become a table row
+and the J=16 choice a config entry, each with numbers on more than gfx1151 (RDNA3.0, RDNA4). The Q8_1 cache touches
+every backend context and the graph loop; upstream would ask for NVIDIA numbers, a review of the invalidation rules
+(stream, views, fused chains) and no switch. The mask-pointer line is a compiler workaround and needs the ISA evidence
+in the PR.
+
+## 4. Inkling 2 fusions and glue kernels
+
+- `CUDA: inkling2: GGML_CUDA_INKLING2_FUSION=0 turns off the Inkling 2 fusions` (default on)
+- `CUDA: inkling2: LDS-tiled relative-position bias kernel` (no switch)
+- `CUDA: inkling2: LDS-tiled f32 GEMM for small f32 matmuls (GGML_CUDA_INKLING_F32_GEMM, default off)`
+
+Tests: upstream's `REL_BIAS` cases, the f32 `MUL_MAT` cases of series 1. The tiled rel-bias kernel is bit-identical to
+`rel_bias_f32`; F32_GEMM is not (KL 0.0008, MoE router excluded).
+
+Upstreamability gaps: the tiled kernel replaces upstream's own `rel_bias_f32` (left in place, unused, so the file
+keeps upstream's text), so it is a straight kernel improvement for upstream's fusion: it needs a comparison against
+upstream's kernel (only the fork's former kernel was measured) and NVIDIA numbers. F32_GEMM is a generic f32 GEMM taken before BLAS for 32..4096 columns: upstream would
+ask why hipBLAS is slow at these shapes (a BLAS config issue may be the real fix), NVIDIA/cuBLAS comparisons, and
+would not accept a model name in a generic matmul path.
+
+## 5. Inkling 2 decode and verify attention
+
+- `CUDA: fattn-vec: read K/V once per K/V head for single-query GQA decode with an indexed bias`
+  (`GGML_CUDA_FATTN_VEC_GQA`, default off)
+- `HIP: fattn: Inkling 2 decode attention for a q8_0/q4_0 cache on RDNA3` (`GGML_CUDA_FATTN_INKLING`, default on;
+  `_MIN_KV` 65536)
+- `HIP: fattn: Inkling 2 small-batch (2..16 queries) attention on RDNA3` (`GGML_CUDA_FATTN_INKLING_SMALL`, default
+  on; `_SMALL_MIN_KV` 32768; `GGML_CUDA_FATTN_INKLING_DEBUG`)
+- `HIP: fattn: Inkling 2 small-batch kernel at short contexts (GGML_CUDA_FATTN_INKLING_SMALL_SHORT, default off)`
+
+Tests: test-flash-attn-indexed-bias (decode and verify shapes in the cache layout), the 24/8-head
+`FLASH_ATTN_EXT` eval cases (65536 and 32768 keys). Not bit-identical to the tile/vec kernels (different split and
+accumulation); KL in the commit messages.
+
+Upstreamability gaps: the kernels are hard-wired to one model (D=128, 24 query heads over 8 K/V heads, an indexed
+bias, q8_0/q4_0, the `[pos][head]` cache layout) and named after it; upstream would want a GQA-aware WMMA decode
+kernel for any head ratio inside `fattn-wmma`/`fattn-mma`, selected by `ggml_cuda_get_best_fattn_kernel` rather
+than by an early return in `ggml_cuda_flash_attn_ext`, with no env switches or thresholds in env, and NVIDIA (MMA)
+parity or a clear HIP-only scope. The vec GQA variant is generic CUDA code that was never run on NVIDIA and measured slower than the plain
+vec kernel on gfx1151, hence off by default; it is the first candidate for removal.
+
+## 6. Inkling 2 prefill attention
+
+- `HIP: fattn: Inkling 2 WMMA prefill attention with the indexed bias on RDNA3` (`GGML_CUDA_FATTN_INKLING_PREFILL`,
+  default on; `_BAND_MAX_KV` 16384)
+- `HIP: fattn-inkling-prefill: split count by workgroup passes for long KV (GGML_CUDA_FATTN_INKLING_PREFILL_GRID=2, default off)`
+- `HIP: fattn-inkling-prefill: second kernel for 128-query tiles with the K/V loads under the WMMAs` (no switch)
+- `HIP: fattn-inkling-prefill: head-major K/V conversion and a per-evaluation flags cache (default off)`
+  (`_PREFILL_V3=1|2`, `_PREFILL_FLAGS_CACHE`)
+
+Tests: test-flash-attn-indexed-bias (prefill shapes, `TEST_INDEXED_BIAS_REPLAY` for the flags cache), the 64/128-query
+eval cases, the 512/1024-query perf cases. GRID=2, the 128-query kernel, V3 and FLAGS_CACHE are bit-identical to the
+first kernel.
+
+Upstreamability gaps: as series 5, plus: one file of about 950 lines with two kernels and three switches;
+upstream would take one kernel. The flags cache adds per-evaluation state to the backend context
+that captured graphs depend on, which needs a design review. Upstream's rocWMMA/MMA prefill path on RDNA is the
+thing to compare against at every rebase: when it catches up, this series goes.
+
+## 7. MoE and dense matmuls on RDNA 3.5
+
+- `HIP: mmq: IQ4_NL MUL_MAT_ID WMMA kernel for the MoE prefill on RDNA3.5` (`GGML_CUDA_INKLING_MOE`, default on;
+  `_MOE_DEBUG`)
+- `HIP: mmq: dense Q8_0 WMMA matmul on RDNA3.5 (GGML_CUDA_INKLING_Q8_DENSE, default off)`
+
+Tests: the IQ4_NL `MUL_MAT_ID` and dense q8_0 `MUL_MAT` cases of series 1. The MoE kernel keeps MMQ's numerics (max
+diff 2e-5); Q8_DENSE does not (KL ~0.004).
+
+Upstreamability gaps: not model-specific in function (any IQ4_NL expert matmul with 128-multiple shapes, any dense
+q8_0), but named after the model and outside the MMQ template system. Upstream would want them as RDNA3.5 configs or
+a WMMA load-tile path inside `mmq.cuh` for IQ4_NL and Q8_0 (where `ggml_cuda_mmq_get_config` already lives), other
+types and RDNA4 considered, and no switches.
+
+## 8. KV cache
+
+- `kv-cache : fast relative-position index fill` (no switch)
+
+Tests: test-rel-pos-fill (CPU, compares with the original loop).
+
+Upstreamability gaps: the relative-position fill is a host-side speedup of upstream's own `set_input_relative_pos`
+and bit-identical; it replaces upstream's loop. With threads from the existing threadpool rather than `std::thread`
+it is a reasonable upstream change.
+
+## 9. Speculative decoding
+
+- `speculative : dspark : greedy chain without in-graph draws (LLAMA_DSPARK_GREEDY_CHAIN, default off)`
+- `speculative : dspark : --spec-draft-p-min on the top token without a confidence head` (no switch)
+- `speculative : n-gram + draft model on hybrid targets: rollback states, ring size, cap heuristics`
+  (`LLAMA_SPEC_NGRAM_RS`, `LLAMA_SPEC_HYB_NG_CAP`, `_NG_GROW`, `_DM_ADAPT`, all off)
+- `speculative : session-wide suffix drafter (--spec-type suffix)` (`LLAMA_SPEC_SUFFIX` parameters)
+
+Tests: test-suffix-draft (CPU). The rest has none.
+
+Upstreamability gaps: the p-min fallback and the DSpark ring-size fix are bug fixes upstream would take with a
+regression test. Everything else is configured through environment variables, which upstream does not do: they
+would become `common_params_speculative` fields and CLI flags (`--spec-ngram-rs`, a suffix parameter string), with
+`--help` text and docs/speculative.md. The suffix drafter needs a server test and acceptance numbers on public data.
+
+## 10. Server context checkpoints
+
+- `server : cheaper context checkpoints on short follow-up turns (default off)` (`LLAMA_SERVER_CKPT_KEEP_RESTORED=1|2`,
+  `_MERGE_NEAR=N`, `_BUF_POOL=1`, `LLAMA_SERVER_PASS_TIMING=1|2`)
+
+Tests: none.
+
+Upstreamability gaps: needs server tests (tools/server/tests) for restore/keep/merge, CLI options instead of env, and
+the timing logs dropped or moved to the existing slot timings. KEEP_RESTORED and BUF_POOL are output-identical and
+the easiest to argue for.
+
+## 11. K/V row lists on AMD (qwen4exp QSA)
+
+- `HIP: fattn: K/V row lists on AMD WMMA` (`GGML_CUDA_FATTN_ROWS_WMMA=0..3`, default 1)
+- `llama : probe K/V row list attention with several queries per list`
+- `HIP: fattn-tile: single-query K/V row lists on AMD, skip the mask scan for short lists` (`GGML_CUDA_FATTN_ROWS_WMMA=4`)
+- `qwen4exp : keep the dense mask for decode on a small cache (LLAMA_KV_ROWS_DECODE_MIN_KV)` (default 8192)
+
+Tests: the QSA `FLASH_ATTN_EXT` cases of series 1 (`-p 'n_cells='`). FORK-QSA.md has the details.
+
+Upstreamability gaps: the closest to an upstream PR of the feature series: it extends upstream's own kv_rows op
+(#33007) to HIP. Upstream would want the mode switch gone (one selection), the decode threshold as a backend
+property or measured per device rather than an env default tuned on gfx1151, the multi-query probe discussed with the
+qwen4exp authors, and RDNA3.0/RDNA4 results.
+
+## 12. Docs, 13. kernel-research
+
+FORK.md, FORK-QSA.md and this file; then `kernel-research/` (standalone HIP prototypes, harnesses, burst scripts and
+notes), one commit, not built by CMake. It belongs out of tree (its own repository): nothing in
+the code series refers to it except comments that cite its notes.
+
+## Differences from main-integrate-20261210
+
+`git diff main-integrate-20261210 upstream-shape-20261210`:
+
+1. `ggml/src/ggml-cuda/fattn-common.cuh`, `fattn-vec.cuh`, `.gitignore`: the vec-kernel tuning hooks are removed
+   (`#include "fattn-tune.h"` under `__has_include`, `GGML_FATTN_VEC_KQ_Q_THREADS`, `GGML_FATTN_VEC_V_Q_ROWS`, the
+   `ggml_cuda_load_kv_a2` helper used only with `GGML_FATTN_VEC_UNALIGNED`). No such header exists and no build
+   defines the macros, so the compiled code is the same.
+2. Switches (owner decision, 2026-12-10), each applied in the commit of its series:
+   - removed with their code: `GGML_CUDA_FATTN_INKLING_PREFILL_GRID=1` and `_PREFILL_QT` / `_PREFILL_SPLITS`,
+     `GGML_CUDA_FATTN_INKLING_PREFILL_Q8` (the `Q8` template of `fp_attn` and `fp_q8_ld8`), `LLAMA_INKLING_KV_ROT`
+     (the whole model commit), `GGML_CUDA_MMQ_J_MAX`, the router mode `GGML_CUDA_INKLING_F32_GEMM=1` (any non-zero
+     value now means `2`);
+   - default flipped to off: `GGML_CUDA_FATTN_VEC_GQA`;
+   - made unconditional (the switch is gone): `GGML_CUDA_INKLING2_TABLE_TILED`, `GGML_CUDA_FATTN_INKLING_PREFILL_V2`
+     (128-query tiles always take `fp_attn2`, `fp_attn<128>` is no longer instantiated), `LLAMA_INKLING_REL_POS_FAST`
+     (on min(8, cores) threads; upstream's loop is replaced).
+   With the live env (which set the unconditional ones to 1 and `VEC_GQA=0`) the outputs are unchanged; with the
+   default env they are those of the live env's settings for these switches.
+3. `FORK.md`: duplicate table rows listed once, the series layout, the switch changes above.
+4. `PATCHSERIES.md`: this file.
+
+Not done: a clang-format pass over the fork's lines (clang-format is not installed on the build machine). Whitespace
+was checked by hand: no trailing blanks or tabs in the code series.
+
+## Proposals
+
+Done (2026-12-10): the dead experiments listed above are removed, `GGML_CUDA_FATTN_VEC_GQA` defaults to off,
+and `TABLE_TILED`, `PREFILL_V2`, `REL_POS_FAST` are unconditional.
+
+Still open:
+
+- not bit-identical, would change default outputs: `GGML_CUDA_INKLING_F32_GEMM=2`, `GGML_CUDA_INKLING_Q8_DENSE=1`,
+  `GGML_CUDA_FATTN_INKLING_SMALL_SHORT=1` (then `GGML_CUDA_FATTN_INKLING_SMALL_MIN_KV` loses its meaning).
+- drafting defaults: `LLAMA_DSPARK_GREEDY_CHAIN=1`, `LLAMA_SPEC_NGRAM_RS=1` (would become CLI flags rather than
+  defaults).
+- `GGML_CUDA_FATTN_VEC_GQA`: now off by default; remove the variant if nobody turns it on.
+- `GGML_CUDA_INKLING2_FUSION` (default on): only a measurement switch; could go once nobody A/Bs upstream's fusions.
+- `GGML_CUDA_FATTN_INKLING_PREFILL_V3` and `_FLAGS_CACHE` (bit-identical, a few % only when the GPU is not
+  power-limited, not in the live env) either become defaults after a measurement or go; the server checkpoint switches
+  are not in the live env either. Naming: the switches mix `GGML_CUDA_INKLING_` and `GGML_CUDA_INKLING2_` prefixes;
+  renaming them would break the live env, so it is left for whenever switches are removed anyway.
+
+## Verification of this layout (2026-12-10)
+
+Logs are kept outside the repository. Two passes: the reshaped series before the switch changes, then the tree
+of this layout.
+
+- Builds (HIP, gfx1151, the FORK.md configuration): the tip and the last commit of every code series (1, 6, 10, 14,
+  17, 21, 25, 27, 28, 32, 33, 37) build. Warnings in fork code: a missing initializer for `common_speculative::hyb`
+  (speculative.cpp) and the deprecated `ggml_flash_attn_ext_add_sinks` / `_add_indexed_bias` calls in
+  test-flash-attn-indexed-bias.
+- test-backend-ops -b ROCm0, default env and the live Inkling env: FLASH_ATTN_EXT 4661/4661, MUL_MAT_ID 1528/1528,
+  MUL_MAT 2903/2903, REL_BIAS 9/9 (MUL_MAT_VEC_SHARED 12/12 in the first pass). test-flash-attn-indexed-bias passes in
+  both envs and with `TEST_INDEXED_BIAS_REPLAY=3 GGML_CUDA_FATTN_INKLING_PREFILL_V3=2
+  GGML_CUDA_FATTN_INKLING_PREFILL_FLAGS_CACHE=1`; test-rel-pos-fill 576/576 bit-identical; test-suffix-draft passes.
+- Logits, Inkling 2 Mini IQ4_NL (q8_0 KV, wikitext, c 512, 100 chunks), base main-integrate-20261210 with the live
+  env: this tree with the live env, and this tree with the default env plus only the live switches that still exist,
+  both give PPL(Q) 7.099712, mean KLD 0.000000, max KLD 6.5e-5, same top 99.992%, the same as main-integrate against
+  itself (that floor is the precision of the stored base logits): the logits are identical.
+- Qwen4 35B-A3B Q8_0 (lazy mode, code text, c 16384, 4 chunks): identical to main-integrate in the first pass. The
+  switch changes touch Inkling-only code (indexed-bias attention, the rel-bias op, the relative-position input, the
+  Inkling graph) and a no-op default (`GGML_CUDA_MMQ_J_MAX`); the second Qwen4 run could not load next to the live
+  server (GTT gate).
+- llama-bench, one round, Inkling live env, q8_0 KV, d32768: pp512 728 against 726, tg128 30.56 against 30.53 tok/s.
+  First pass: Qwen4 pp512 @ d65536 743 against 716, tg128 33.34 against 33.45.

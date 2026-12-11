@@ -1,0 +1,182 @@
+# llama.cpp for AMD Strix Halo (gfx1151, ROCm)
+
+This is a personal fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp), tuned for one machine class:
+AMD Strix Halo (Radeon 8060S, `gfx1151`, RDNA 3.5) with the ROCm/HIP backend and unified memory. It is rebased on
+upstream master from time to time. Everything not listed here is upstream's.
+
+Current base: upstream `42db93ea2` (2026-12-10). The previous base was `33aeb17f8` (2026-11-24); see "Rebase onto
+42db93ea2" below for what changed.
+
+**Read this first**
+
+- The kernels and fusions added here were written by AI agents (Claude) under the direction of the fork's owner. They
+  have **not** been reviewed by the llama.cpp maintainers.
+- They are measured on gfx1151 only. Paths gated on RDNA 3 / RDNA 3.5 are untested on other RDNA generations, and none
+  of this was tried on NVIDIA.
+- **Do not report issues with this fork to ggml-org/llama.cpp.** If something breaks, turn the relevant switch off
+  (below); if it still breaks on an upstream build, it is an upstream issue, otherwise it is this fork's.
+
+## What is added
+
+The commits are ordered feature series with upstream-style titles (`CUDA: ...`, `HIP: ...`, `tests : ...`,
+`speculative : ...`, `server : ...`, `qwen4exp : ...`): tests first, then the profiling tools, the changes that help
+any model on RDNA 3.5, and one series per feature (Inkling 2 fusions, decode attention, prefill attention, MoE and
+dense matmuls, model and KV cache, drafting, server checkpoints, K/V row lists on AMD). Each series can be dropped on
+its own when upstream absorbs it. `PATCHSERIES.md` lists the series, their switches and tests, and what upstream
+would ask for before accepting each. The standalone prototypes and notes under `kernel-research/` are one last
+commit and are not built by CMake.
+
+The Inkling 2 model graph is upstream's. The glue-op fusions
+(short conv, depth mix, loop controller, L2 clip, SiTU, relative-position bias) are upstream's too (`fusion.cu`,
+`inkling2.cu`); the fork only adds a switch to turn them off.
+
+## Build
+
+The usual HIP build, with rocWMMA for the WMMA kernels:
+
+```
+cmake -B build-rocm -DGGML_HIP=ON -DGPU_TARGETS=gfx1151 -DAMDGPU_TARGETS=gfx1151 \
+      -DGGML_HIP_ROCWMMA_FATTN=ON -DGGML_HIP_NO_VMM=ON -DCMAKE_BUILD_TYPE=Release \
+      -DGGML_CUDA_FA_ALL_QUANTS=OFF "-DGGML_CUDA_FA_QUANTS=q4_0-q4_0;q8_0-q8_0;f16-f16"
+cmake --build build-rocm --target llama-server llama-bench test-backend-ops
+```
+
+## Runtime switches
+
+All are environment variables read once per process. Unset means the default.
+
+| variable | default | effect | to disable |
+|---|---|---|---|
+| `GGML_CUDA_INKLING2_FUSION` | on | upstream's Inkling 2 glue-op fusions (`ggml_cuda_try_fuse_inkling2`: short conv + state store, loop controller, depth mix, L2 clip, SiTU, relative-position bias) | `=0` |
+| `GGML_CUDA_MMVQ_Q8_CACHE` | on | consecutive quantized matrix-vector products that read the same activations (the projections of an attention block) quantize them to Q8_1 once; bit-identical | `=0` |
+| `GGML_CUDA_FATTN_INKLING` | on | one-query decode attention over a q8_0/q4_0 KV cache with the indexed bias, contexts of `GGML_CUDA_FATTN_INKLING_MIN_KV` (65536) keys and more | `=0` |
+| `GGML_CUDA_FATTN_INKLING_SMALL` | on | the same for 2..16 queries (speculative-decoding verify), from `GGML_CUDA_FATTN_INKLING_SMALL_MIN_KV` (32768) keys | `=0` |
+| `GGML_CUDA_FATTN_INKLING_SMALL_SHORT` | off | `1`: the 2..16-query kernel also takes the contexts below `GGML_CUDA_FATTN_INKLING_SMALL_MIN_KV`, from 256 keys up, i.e. the verify batches on the sliding-window layers and on the full-attention layers of a context under 32k tokens. Without it they go to the tile kernel, which converts all of K and V to f16 at every call and reads the copy once per query head. The key split is sized to the context (about 20 chunks of 64..512 keys). Per call with 6 queries in the model: 1.4-1.6x less time on a window layer, 3.2x at 8k keys, 4.2x at 16k; a 6-token batch at 16k depth takes 9 ms less. Not bit-identical to the tile kernel (different arithmetic: f16 WMMA with f32 accumulation instead of f16 accumulation; KL in the commit message). One-query decode and contexts from 32768 keys are unchanged | leave unset |
+| `GGML_CUDA_FATTN_INKLING_PREFILL` | on | WMMA prefill attention with the indexed bias; `GGML_CUDA_FATTN_INKLING_BAND_MAX_KV` (16384) bounds the band bias path | `=0` |
+| `GGML_CUDA_FATTN_INKLING_PREFILL_GRID` | off | `2`: above 4096 keys, the split count with the fewest workgroup passes over the WGPs (bit-identical; -7% per long call at -ub 512, no change at -ub 1024) | leave unset |
+| `GGML_CUDA_INKLING_Q8_DENSE` | off | dense Q8_0 `MUL_MAT` (rows % 128, >= 64 tokens, no fusion) on RDNA 3.5 through a WMMA kernel built like the IQ4_NL MoE one, 1.2-1.45x faster than MMQ on the attention projections; not bit-identical (KL ~0.004-0.005, PPL unchanged). | leave unset |
+| `GGML_CUDA_INKLING_F32_GEMM` | off | `2` (any non-zero value): the f32 x f32 matmuls of 32..4096 tokens (Inkling 2 loop controllers) run as an LDS-tiled fp32 kernel, 2-2.6x faster, MoE router excluded (KL ~0.0008) | leave unset |
+| `GGML_CUDA_FATTN_INKLING_PREFILL_V3` | off | prefill attention over whole 128-query tiles and a q8_0 cache: the f16 copy of K/V that every call makes is written head-major instead of in the cache's `[pos][head]` order, and the 128-query kernel (`fp_attn2`) reads that. `1`: K and V as `[head][pos][128]`; `2`: V as the kernel's transposed 64-key tiles, so the kernel copies them instead of transposing them once per query tile. A workgroup reads one head, so its K/V loads become contiguous (they used 256 B of every 2048 B). Same values and the same arithmetic in the same order, bit-identical output; 10-15% less kernel time at 131072 keys in the standalone harness on an otherwise idle GPU, a few % when the GPU is power-limited | leave unset |
+| `GGML_CUDA_FATTN_INKLING_PREFILL_FLAGS_CACHE` | off | `1`: the prefill attention kernels' per-tile flags (a scan of the mask and relative-position index tensors, ~4 ms at 131072 keys x 1024 queries) are computed once per graph evaluation and shared by the attention layers that read the same two tensors, instead of once per layer. Bit-identical. The buffers belong to the backend context and are never moved, entries are dropped at the start of every evaluation that dispatches ops and when a node writes into either tensor; a captured graph holds the scan in front of its users and replays it | leave unset |
+| `GGML_CUDA_FATTN_VEC_GQA` | off | `1`: GQA variant of the vector flash-attention kernel when decoding with an indexed bias (measured slower than the per-head kernel on gfx1151) | leave unset |
+| `GGML_CUDA_INKLING_MOE` | on | dedicated IQ4_NL `MUL_MAT_ID` WMMA kernel on RDNA 3.5 | `=0` |
+| `LLAMA_DSPARK_GREEDY_CHAIN` | off | Inkling 2 DSpark draft: chain the rnn Markov head on the argmax and build no in-graph draws (fewer ops per draft). Probabilistic drafting (`--spec-draft-sampling probabilistic`) is then ignored | leave unset |
+| `GGML_CUDA_MMID_Q8_MMQ_MIN` | `4` | RDNA 3.5: Q8_0 `MUL_MAT_ID` goes to MMQ from this many tokens (MMVQ below) | `=0` (stock table) |
+| `--spec-type suffix`, `LLAMA_SPEC_SUFFIX` | off | session-wide suffix drafter after SuffixDecoding (arXiv 2411.04975), see below. `LLAMA_SPEC_SUFFIX=key=value,...` overrides its parameters and does nothing without the spec type | leave `suffix` out of `--spec-type` |
+| `LLAMA_SERVER_CKPT_KEEP_RESTORED` | off | llama-server, models with a recurrent state: a prompt that starts from a restored context checkpoint takes its first checkpoint at the place it was restored from, i.e. it copies the state it just loaded back out of the device. `1` keeps the restored checkpoint (moved to the end of the list, protected from eviction like one made by the current task) when its token count and positions match and nothing was decoded in between; `2` saves it anyway, compares the bytes with the restored one and logs the result (debug). One state copy less per request; same outputs | leave unset |
+| `LLAMA_SERVER_CKPT_MERGE_NEAR` | off | llama-server: `N` > 0 drops the prompt break (and its checkpoint) at the start of the last user message when another checkpoint lies at most `N` tokens before it, so a short follow-up turn is two passes instead of three. An edit of the last message then restores that earlier checkpoint and re-reads up to `N` more tokens. It changes how the prompt is split into batches, and results are not bit-identical across batch splits (with or without this switch a cached prompt and the same prompt read from scratch can differ at near-tied tokens) | leave unset |
+| `LLAMA_SERVER_CKPT_BUF_POOL` | off | llama-server: `1` takes the host buffer of a context checkpoint's target state from a pool: the buffers of erased checkpoints, plus one spare that a helper thread allocates and touches ahead of time (up to 3 idle buffers). Most of the checkpoint copy time was the kernel mapping the pages of a new buffer (88.7 MiB: ~25 ms -> ~5 ms). Same bytes in the checkpoint | leave unset |
+| `LLAMA_SERVER_PASS_TIMING` | off | llama-server: `1` logs one line per decoded batch (target enqueue, synchronize, draft mirror) and per context checkpoint (target and draft copy time and size), and waits for the target before a checkpoint so the copy is timed alone; `2` also synchronizes both contexts after every batch, so the device time lands on the batch that queued it (changes what it measures) | leave unset |
+| `LLAMA_UBATCH_TIMING` | off | `1`: one line per ubatch with the host time of each phase: graph build, graph allocation, `set_inputs`, compute enqueue, and whether the previous graph was reused | leave unset |
+| `GGML_CUDA_OP_STATS` | off | `1`: count dispatched ops and fused chains per graph evaluation; `2`: also synchronize and time each kind of op (slow) | leave unset |
+| `GGML_CUDA_OP_STATS_SHAPES`, `GGML_CUDA_OP_STATS_TRACE` | off | with `GGML_CUDA_OP_STATS`: key the matmul and attention ops by shape at level 1 too; `TRACE=<n>` prints one line per dispatch of graph evaluation n. While a HIP graph is captured the stats also count the kernels each op launches | leave unset |
+| `GGML_CUDA_STEP_TIMING` | off | `1`: one line per graph evaluation with its mode (direct, capture, replay), the host time to enqueue it and the time the stream needs to drain; synchronizes around every evaluation | leave unset |
+| `GGML_CUDA_MMID_ROUTE_STATS` | off | `1`: per-shape histogram of experts touched by small `MUL_MAT_ID` batches, printed at exit (synchronizes the stream) | leave unset |
+| `LLAMA_SPEC_NGRAM_RS` | off | `1`: keep recurrent rollback states for the longest n-gram draft too (hybrid/recurrent targets) | leave unset |
+| `LLAMA_SPEC_HYB_DM_ADAPT`, `LLAMA_SPEC_HYB_NG_GROW`, `LLAMA_SPEC_HYB_NG_CAP` | off | hybrid n-gram + draft-model heuristics: `K,thr,n` cuts draft-model drafts to n when the rolling acceptance over K steps is below thr; `c0,cmax` grows the n-gram cap from c0 to cmax on full accepts; `N` fixed n-gram cap | leave unset |
+| `GGML_CUDA_FATTN_INKLING_DEBUG`, `GGML_CUDA_INKLING_MOE_DEBUG` | off | log which calls the dedicated kernels take or reject | leave unset |
+
+`GGML_CUDA_DISABLE_FUSION=1` (upstream) turns off every fusion. The J=16 `MUL_MAT_ID` tile choice on RDNA 3.5 has no
+switch. With every switch above at `0` the fork's dedicated kernels are bypassed and the stock upstream kernels run
+(upstream has the indexed bias in its tile/vec flash-attention kernels since #33063).
+
+Upstream's few-row MMQ (#32224, WMMA on RDNA 3.5) is chosen before MMVQ/MMQ for small batches where it applies, so the
+`GGML_CUDA_MMID_Q8_MMQ_MIN` crossover only matters for the batches it does not take.
+
+## Always on, without a switch
+
+- Upstream's fused relative-position bias (`rel_bias`, the PAD MUL_MAT SUB chain) runs as an LDS-tiled kernel with
+  coalesced weight reads instead of `rel_bias_f32`; same k order and multiply-add, bit-identical (was
+  `GGML_CUDA_INKLING2_TABLE_TILED=1`).
+- Prefill attention over whole 128-query tiles runs `fp_attn2`, with the tile loop reordered around its memory
+  traffic: the next K/V tile loads overlap the WMMAs, and the far key tiles read no mask or index rows. Same arithmetic
+  in the same order as `fp_attn`, bit-identical; 20-25% less time per call from 16k keys up (was
+  `GGML_CUDA_FATTN_INKLING_PREFILL_V2=1`).
+- The host fill of the relative-position index tensors (`attn_inp_rel_pos`, `_swa`, I32 `[n_kv, n_tokens]`, ~537 MB
+  per 1024-token ubatch at 128k keys) snapshots the cell positions once, fills each token row with a branch-free
+  subtract-and-clamp on min(8, cores) threads and writes straight into the host input buffer. Bit-identical
+  (`test-rel-pos-fill`); 8x faster than the old loop in a CPU micro-benchmark (was `LLAMA_INKLING_REL_POS_FAST=1`).
+
+Removed on 2026-12-10 as experiments that did not pay: `GGML_CUDA_FATTN_INKLING_PREFILL_GRID=1` and the `_QT` /
+`_SPLITS` forcing knobs, `GGML_CUDA_FATTN_INKLING_PREFILL_Q8`, `LLAMA_INKLING_KV_ROT`, `GGML_CUDA_MMQ_J_MAX` and
+the router mode `GGML_CUDA_INKLING_F32_GEMM=1` (any non-zero value now means `2`). Setting the others, or the three
+switches above, does nothing. `GGML_CUDA_FATTN_VEC_GQA` is now off by default.
+
+## Suffix drafter
+
+`--spec-type suffix` adds a drafter without a model (`common/suffix-draft.*`). It keeps one token log per server
+process with every prompt and every generated token of every slot, across requests, and drafts the continuation
+that followed the longest and most frequent earlier occurrences of the current context's suffix. Listed with a draft
+model (`--spec-type suffix,draft-dspark`) it drafts first and the draft model takes the steps it declines, the same
+way `ngram-simple` combines with a draft model. It counts as an n-gram drafter for `LLAMA_SPEC_NGRAM_RS` and
+`LLAMA_SPEC_HYB_NG_GROW` / `LLAMA_SPEC_HYB_NG_CAP`.
+
+- Index: a hash chain over the grams of `k` tokens (8 bytes per token, O(1) per appended token). The occurrences
+  of the last `k` tokens are walked most recent first, up to `cand` of them, and each is compared backwards for up to
+  `pmax` tokens. That gives what a suffix-tree walk gives (the node of every pattern length `p` and its count) for the
+  occurrences it looks at.
+- Draft: as in the paper, for each `p` the path follows the most frequent next token, `D` multiplies by its share
+  of the occurrences, the path is at most `alpha * p` tokens, and the path with the highest score (the sum of `D`,
+  an estimate of the accepted tokens) wins. It is used when the score reaches `tau`. Not in the paper: `D` also
+  multiplies by `q(m) = qmax * (1 - 2^-(m / qhalf))` per token, `m` being the length matched so far plus
+  `qcount * log2(agreeing occurrences)`, and the path ends when `D` falls below `dmin`. A single occurrence has a
+  share of 1 at any pattern length, but a 4-token match was right about half the time and a 16-token match 9 times in
+  10 on recorded agent traffic. `qhalf=0` gives the paper's `D`.
+- Prompts repeat the previous prompt, so only what follows the longest common prefix with one of the last
+  `streams` token sequences is appended. Beyond `max` tokens the older half of the log is dropped.
+
+Defaults: `k=4,pmax=48,alpha=2,nmax=48,cand=32,walk=256,dmin=0.34,tau=6,qhalf=4,qmax=0.97,qcount=2,streams=8,max=8388608`.
+
+The log is shared by all slots of the process: a draft can come from another request's tokens. Drafts are only
+proposals that the target verifies, so outputs do not depend on the log, but timing does.
+
+`kernel-research/suffix-draft/` has an offline simulator (`sim.cpp`: replays tokenized transcripts through the
+drafter and through the `ngram-simple` search), `prep_tokens.py` (tokenizes recorded chat requests through a server's
+`/apply-template` and `/tokenize`) and `replay.py` (replays recorded conversations greedily against a server and
+compares speed, acceptance and outputs between two runs).
+
+## Tests
+
+`test-backend-ops -o FLASH_ATTN_EXT`, `-o MUL_MAT_ID` and `-o MUL_MAT_VEC_SHARED` compare each added path against the
+CPU backend; the 24/8-head `FLASH_ATTN_EXT` indexed-bias cases (kv 65536 / 32768 / 4096) reach the dedicated decode,
+small-batch and prefill kernels. Upstream's `SITU`, `L2_CLIP`, `REL_BIAS`, `SHORT_CONV`, `DEPTH_MIX` and `LOOP_CTRL` cases
+cover its Inkling 2 fusions. `test-flash-attn-indexed-bias` compares the indexed bias against the CPU backend on the Inkling 2 shapes in the
+cache layout (decode, verify and prefill, with `TEST_INDEXED_BIAS_DUMP` / `TEST_INDEXED_BIAS_REPLAY`). `test-rel-pos-fill`
+(CPU only) compares the fork's relative-position index fill with the original loop. `test-suffix-draft` (CPU only) checks
+the suffix drafter.
+
+## Rebase onto 42db93ea2 (2026-12-10)
+
+Dropped, because upstream now has the same thing (upstream's code is used):
+
+| fork commit | upstream |
+|---|---|
+| `87fce1d93` CUDA/HIP indexed bias + Inkling 2 graph (#32740 remainder) | #33063, #33053, #33178 (API now `ggml_flash_attn_ext_set_bias`) |
+| `5466cafa8` normalized depth states once, `c76aab8d8` glue chains together in the graph | #32948, #33060, #33726 graph |
+| `3b7ae415e` fused Inkling 2 glue-op chains | #33060, #33726, #33925, #33507, #33504 |
+| `0472dcb86` compact bias table (PAD MUL_MAT SUB) | #33726 rel-bias fusion |
+| `0ede8941f` L2_NORM row clip | #33060 L2 clip fusion |
+| `a5c68ade7` multi-token short conv (`GGML_CUDA_INKLING2_CONV_MT`) | #33060/#33504: the short-conv fusion takes any token count |
+| `4f0fbb33a` SiTU without a per-expert scale (`GGML_CUDA_INKLING2_SITU_PLAIN`) | #33060 SiTU fusion matches that chain |
+| `f6c5c9e11` top-k MoE norm by `sum + eps` (`GGML_CUDA_TOPK_MOE_NORM_EPS`) | #32943 |
+
+Changed: the GQA vec variant and the dedicated decode/small-batch/prefill kernels now take upstream's
+`fattn_bias_indexed` and add the bias in F32 (upstream's semantics, was rounded to half); `GGML_CUDA_INKLING2_FUSION`
+gates upstream's fusions; the standalone `test-flash-attn-indexed-bias` is gone (upstream's
+`test_flash_attn_ext_bias_indexed` cases cover the same shapes); `GGML_CUDA_OP_STATS` hooks sit in upstream's
+`ggml_cuda_graph_evaluate_and_capture` after the internal async join.
+
+The `inkling-hybrid` commits (main..f945bfaa8: prefill kernels V2/V3, flags cache, Q8_DENSE, F32_GEMM, SMALL_SHORT,
+REL_POS_FAST, the server checkpoint switches, the suffix drafter) are carried on top, every switch still off by
+default. `GGML_CUDA_INKLING2_TABLE_TILED` now replaces upstream's `rel_bias_f32` instead of the fork's former TABLE
+kernel; `LLAMA_INKLING_REL_POS_FAST` fills upstream's index tensor (no kv_rows, key j is cell j);
+`LLAMA_SERVER_CKPT_KEEP_RESTORED` protects the kept checkpoint in upstream's rewritten eviction loop; the PREFILL_V2
+band path adds the bias in F32 like the other kernels; `test-flash-attn-indexed-bias` is back (it covers the cache
+layout and the prefill/verify shapes that `test-backend-ops` does not), on the non-deprecated bias API.
+
+One line of upstream's `fattn-vec.cuh` is changed back: the mask pointer of the indexed-bias variants keeps its null
+check (`mask ? ... : nullptr`). Without it clang 21 for gfx1151 emits the K/V row loads of the q8_0/q4_0 kernels two
+per clause with a wait after each, and one-query decode attention at 32768 keys takes 812-839 us instead of 405-441
+(q8_0) and 498-505 instead of 350-368 (q4_0). No switch: the arithmetic is unchanged. To check after a compiler or
+upstream change: `FA_PERF_INDEXED_BIAS=1 test-backend-ops perf -o FLASH_ATTN_EXT -p
+'hsk=128,hsv=128,nh=8,nr23=\[3,1\],kv=32768,nb=1,'`; the q8_0 line should be at or below the line without the bias.
