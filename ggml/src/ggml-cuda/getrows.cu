@@ -129,6 +129,34 @@ static __global__ void k_get_rows_float_vec(
     }
 }
 
+// Many short rows: a block copies rows_per_block rows, one thread per element.
+// The kernels above launch one block per row, which leaves most of its threads idle for rows shorter than the block.
+template<typename src0_t, typename dst_t>
+static __global__ void k_get_rows_float_short(
+        const src0_t * src0_ptr, const int32_t * src1_ptr, dst_t * dst_ptr,
+        const uint3 ne00_fdv, const int64_t ne10, const int rows_per_block,
+        const size_t s1, const size_t nb01, const size_t s10) {
+    ggml_cuda_pdl_lc();
+    const src0_t  * GGML_CUDA_RESTRICT src0 = src0_ptr;
+    const int32_t * GGML_CUDA_RESTRICT src1 = src1_ptr;
+    dst_t         * GGML_CUDA_RESTRICT dst  = dst_ptr;
+    ggml_cuda_pdl_sync();
+
+    const int     ne00 = ne00_fdv.z;
+    const int64_t i10_0 = int64_t(blockIdx.x)*rows_per_block;
+
+    for (int i = threadIdx.x; i < rows_per_block*ne00; i += blockDim.x) {
+        const uint2   dm  = fast_div_modulo((uint32_t) i, ne00_fdv);
+        const int64_t i10 = i10_0 + dm.x;
+        if (i10 >= ne10) {
+            break;
+        }
+        const int i01 = src1[i10*s10];
+        const src0_t * src0_row = (const src0_t *) ((const char *) src0 + i01*nb01);
+        dst[i10*s1 + dm.y] = ggml_cuda_cast<dst_t>(src0_row[dm.y]);
+    }
+}
+
 template<typename grad_t, typename dst_t>
 static __global__ void k_get_rows_back_float(
         const grad_t * __restrict__ grad, const int32_t * __restrict__ rows, dst_t * __restrict__ dst,
@@ -253,6 +281,18 @@ static void get_rows_cuda_float(
     GGML_ASSERT(ne12 > 0);
     GGML_ASSERT(ne11 <= std::numeric_limits<uint32_t>::max() / ne12);
     const uint3 ne12_fdv = init_fastdiv_values(ne12);
+
+    // many short rows (e.g. gathering the pooled keys of a sparse attention indexer)
+    // GGML_CUDA_GET_ROWS_SHORT=1 (default off): several rows per block
+    static const bool short_rows = [] { const char * env = getenv("GGML_CUDA_GET_ROWS_SHORT"); return env && atoi(env) != 0; }();
+    if (short_rows && ne11 == 1 && ne12 == 1 && ne10 >= 1024 && ne00 <= 1024) {
+        const int rows_per_block = 4096 / ne00; // 16 elements per thread
+        const dim3 block_nums((ne10 + rows_per_block - 1) / rows_per_block, 1, 1);
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{block_nums, block_dims, 0, stream};
+        ggml_cuda_kernel_launch(k_get_rows_float_short<src0_t, dst_t>, launch_params,
+            src0_d, src1_d, dst_d, init_fastdiv_values(ne00), ne10, rows_per_block, s1, nb01, s10);
+        return;
+    }
 
     if constexpr (std::is_same<src0_t, dst_t>::value) {
         constexpr int VEC = 16 / sizeof(dst_t);
