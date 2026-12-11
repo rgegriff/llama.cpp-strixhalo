@@ -1,6 +1,7 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "mm.cuh"
+#include "mmf-bf16-wmma.cuh"
 #include "convert.cuh"
 #include "fp8.cuh"
 #include "fusion.cuh"
@@ -466,6 +467,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     if (ggml_cuda_inkling_f32_gemm(ctx, src0, src1, dst)) {
         return false; // no weight scale applied in-kernel
+    }
+    if (ggml_cuda_mul_mat_bf16_wmma(ctx, src0, src1, dst)) {
+        return false;
     }
 
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
