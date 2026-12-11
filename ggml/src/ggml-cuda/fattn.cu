@@ -642,6 +642,45 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
     }
 }
 
+// K/V row lists on AMD WMMA (RDNA3 and later), see ggml_flash_attn_ext_rows
+// GGML_CUDA_FATTN_ROWS_WMMA: 0 = not supported (the caller keeps the dense mask), 1 = default,
+//                            2 = MMA kernel for all shapes (no vec kernel for single queries),
+//                            3 = lists with a single query only (prompts keep the dense mask),
+static int ggml_cuda_fattn_rows_wmma_mode() {
+    static const int mode = [] {
+        const char * env = getenv("GGML_CUDA_FATTN_ROWS_WMMA");
+        return env ? atoi(env) : 1;
+    }();
+    return mode;
+}
+
+static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_kv_rows_wmma(const ggml_tensor * dst, const int64_t n_kv, const float logit_softcap) {
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+
+    const int mode = ggml_cuda_fattn_rows_wmma_mode();
+    if (mode == 0 || !mask || logit_softcap != 0.0f) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+
+    // one query per list (decode, drafts): the vec kernel reads the listed rows of any K/V type in place
+    // an f32 K/V would be converted as a whole, the MMA kernel converts a quantized K/V
+    const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 && Q->ne[1] == 1 &&
+        K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
+        ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
+    if (vec_rows && mode != 2) {
+        return BEST_FATTN_KERNEL_VEC;
+    }
+
+    // several queries per list (prompts): WMMA tiles over the listed rows
+    if (mode != 3 && ggml_cuda_flash_attn_ext_mma_f16_may_use_kv_rows(Q->ne[0], V->ne[0])) {
+        return BEST_FATTN_KERNEL_MMA_F16;
+    }
+    return vec_rows ? BEST_FATTN_KERNEL_VEC : BEST_FATTN_KERNEL_NONE;
+}
+
 static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
 #ifndef FLASH_ATTN_AVAILABLE
     GGML_UNUSED(device); GGML_UNUSED(dst);
@@ -768,11 +807,16 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // without a bias only the MMA and vec kernels read K/V through kv_rows
     if (kv_rows) {
+        float logit_softcap = 0.0f;
+        memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+
+        if (amd_wmma_available(cc)) {
+            return ggml_cuda_get_best_fattn_kernel_kv_rows_wmma(dst, n_kv, logit_softcap);
+        }
+
         if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask)) {
             return BEST_FATTN_KERNEL_NONE;
         }
-        float logit_softcap = 0.0f;
-        memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
 
         // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA kernel would convert the whole cache to f16
         // only for K/V pairs with a compiled vec kernel, the f16 fallback of the vec kernel also converts the whole cache
