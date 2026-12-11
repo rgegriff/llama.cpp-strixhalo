@@ -7,6 +7,7 @@
 #include "log.h"
 #include "ngram-cache.h"
 #include "ngram-map.h"
+#include "suffix-draft.h"
 #include "ngram-mod.h"
 #include "sampling.h"
 
@@ -83,7 +84,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
     {"ngram-mod",      COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
-    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE}
+    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE},
+    {"suffix",         COMMON_SPECULATIVE_TYPE_SUFFIX}
 };
 
 static std::string common_speculative_get_devices_str(const std::vector<ggml_backend_dev_t> & devices) {
@@ -2922,6 +2924,60 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     }
 };
 
+// session-wide suffix drafter: one token log for all sequences, kept for the life of the process
+struct common_speculative_impl_suffix : public common_speculative_impl {
+    common_suffix_log slog;
+
+    size_t n_below_tau = 0; // drafts found but scored below tau
+
+    common_speculative_impl_suffix(uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_SUFFIX, n_seq, common_suffix_params_env().n_max)
+        , slog(common_suffix_params_env())
+    {
+        const auto & p = slog.params;
+        SPC_INF("suffix drafter: k = %d, p_max = %d, alpha = %.2f, n_max = %d, n_cand = %d, d_min = %.2f, tau = %.2f, q = %.2f * (1 - 2^-(m / %.1f)), log of up to %lld tokens\n",
+                p.k_min, p.p_max, (double) p.alpha, p.n_max, p.n_cand, (double) p.d_min, (double) p.tau, (double) p.q_max, (double) p.q_half, (long long) p.max_tokens);
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        slog.sync(seq_id, prompt.data(), prompt.size());
+        SPC_DBG("suffix log: %zu tokens in %zu segments after a prompt of %zu tokens, %zu drafts below tau so far\n",
+                slog.n_tokens(), slog.n_segments(), prompt.size(), n_below_tau);
+    }
+
+    bool process(const common_batch & /*batch*/) override {
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        assert(dparams.size() == n_seq);
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
+                continue;
+            }
+
+            // the tokens accepted since the last call arrive here, with the prompt
+            slog.sync(seq_id, dp.prompt->data(), dp.prompt->size(), true, dp.id_last);
+
+            common_suffix_draft_info info;
+            *dp.result = slog.draft(seq_id, dp.n_max > 0 ? dp.n_max : n_max, &info);
+            if (dp.result->empty() && info.score > 0.0f) {
+                n_below_tau++;
+            }
+            if (!dp.result->empty()) {
+                SPC_DBG("suffix draft: p = %d, count = %d of %d, score = %.2f, %zu tokens\n",
+                        info.p, info.count, info.n_cand, (double) info.score, dp.result->size());
+            }
+        }
+    }
+
+    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
+        // noop
+    }
+};
+
 struct common_speculative {
     common_speculative_draft_params_vec dparams;
 
@@ -2961,7 +3017,7 @@ struct common_speculative {
 static bool common_speculative_type_is_ngram(common_speculative_type t) {
     return t == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE || t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K ||
            t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V || t == COMMON_SPECULATIVE_TYPE_NGRAM_MOD ||
-           t == COMMON_SPECULATIVE_TYPE_NGRAM_CACHE;
+           t == COMMON_SPECULATIVE_TYPE_NGRAM_CACHE || t == COMMON_SPECULATIVE_TYPE_SUFFIX;
 }
 
 static common_ngram_map get_common_ngram_map(
@@ -3022,6 +3078,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:      return "ngram-mod";
         case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:    return "ngram-cache";
+        case COMMON_SPECULATIVE_TYPE_SUFFIX:         return "suffix";
         default:                                     return "unknown";
     }
 }
@@ -3124,6 +3181,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
                 n_max = std::max(n_max, (int32_t) 8);
+                break;
+            case COMMON_SPECULATIVE_TYPE_SUFFIX:
+                n_max = std::max(n_max, (int32_t) common_speculative_suffix_n_max());
                 break;
             case COMMON_SPECULATIVE_TYPE_NONE:
             case COMMON_SPECULATIVE_TYPE_COUNT:
@@ -3413,10 +3473,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_SUFFIX);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
@@ -3528,6 +3589,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 impls.push_back(create_state_ngram_cache(config, n_seq));
                 break;
             }
+            case COMMON_SPECULATIVE_TYPE_SUFFIX: {
+                impls.push_back(std::make_unique<common_speculative_impl_suffix>(n_seq));
+                break;
+            }
             default:
                 break;
         }
@@ -3547,6 +3612,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
             case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+            case COMMON_SPECULATIVE_TYPE_SUFFIX:
                 return false;
             default:
                 return true;
