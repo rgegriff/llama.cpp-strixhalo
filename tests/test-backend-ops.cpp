@@ -14770,6 +14770,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, m, 33, k, {2, 3}, {2, 1}));
         }
     }
+    // Inkling 2 Mini f32 prefill matmuls (loop controller down/gain/forget, MoE router), plus odd sizes for the tiled f32 path
+    for (int n : { 512, 1024, 37 }) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32,   64, n, 4608, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 2304, n,   64, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32,  128, n, 2304, {1, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 100, 77, 1000, {1, 1}, {1, 1}));
+    // Inkling 2 Mini dense q8_0 shapes (the RDNA3.5 dense WMMA path: rows % 128, >= 64 columns), full and ragged column tiles
+    for (int n : { 64, 100, 1024 }) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 3072, n, 2304, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2304, n, 3072, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  384, n, 2304, {1, 1}, {1, 1}));
+    }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
 
@@ -15068,6 +15081,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         // experts that receive no rows at all
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 1, false, 512, 1, 256));
     }
+
+    // IQ4_NL experts with ne00, ne01 multiples of 128: the dedicated RDNA3.5 MUL_MAT_ID kernel (ggml-cuda/mmq-inkling-moe.cu)
+    // takes these; both broadcast (gate/up) and per-slot (down) activations, full and partial 16/32-token tiles,
+    // experts with no rows, and a 128-expert routing like Inkling 2 Mini's.
+    for (int n : {32, 33, 47, 48, 49, 100}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 4, 4, false, 512, n, 256));
+    }
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32,  16, 4, true,  256,  64, 384));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32,  16, 4, false, 256,  64, 384));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8, true,  256, 512, 128));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8, false, 256, 512, 128));
 
     for (ggml_type type_a : other_types) {
         for (ggml_type type_b : {GGML_TYPE_F32}) {
@@ -17392,6 +17416,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 1, 2, 3}, true, false, 2048));
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 0));
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 1, 2, 3}, true, false, 0));
+    }
+
+    // Inkling 2 Mini dense q8_0 prefill matmuls: attn_q/gate, attn_output, attn_k/v, attn_rel, attn_sink_proj
+    for (int n : { 512, 1024 }) {
+        for (auto mk : std::vector<std::pair<int, int>>{ {3072, 2304}, {2304, 3072}, {1024, 2304}, {384, 2304}, {24, 2304} }) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
+        }
+    }
+    // Inkling 2 Mini f32 prefill matmuls: loop controller down (K 4608), gain/forget (K 64), MoE router (K 2304)
+    for (int n : { 512, 1024 }) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32,   64, n, 4608, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 2304, n,   64, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32,  128, n, 2304, {1, 1}, {1, 1}));
     }
 
     // Inkling 2 Mini full-attention prefill: one 512-token ubatch at a long KV
