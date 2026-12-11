@@ -2,6 +2,8 @@
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
 
+#include <algorithm>
+
 
 static constexpr int DSV4_HC = 4;
 
@@ -119,31 +121,30 @@ static __global__ void dsv4_hc_pre(
         int64_t sd1,
         float   scale) {
     ggml_cuda_pdl_lc();
-    const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t nr = n_embd * n_tokens;
+    // one block row per token (the grid wraps beyond its y limit), so no thread divides by n_embd
+    const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
 
-    if (ir >= nr) {
+    if (i0 >= n_embd) {
         return;
     }
 
     ggml_cuda_pdl_sync();
 
-    const int64_t i0 = ir % n_embd;
-    const int64_t it = ir / n_embd;
-
-    float sum = 0.0f;
-    for (int64_t ih = 0; ih < hc; ++ih) {
-        const float xv = ggml_cuda_cast<float>(x[i0*sx0 + ih*sx1 + it*sx2]);
-        float wv;
-        if constexpr (gated) {
-            wv = 1.0f / (1.0f + expf(-ggml_cuda_cast<float>(weights[i0*sw0 + ih*sw1 + it*sw2])));
-        } else {
-            wv = ggml_cuda_cast<float>(weights[ih*sw0 + it*sw1]);
+    for (int64_t it = blockIdx.y; it < n_tokens; it += gridDim.y) {
+        float sum = 0.0f;
+        for (int64_t ih = 0; ih < hc; ++ih) {
+            const float xv = ggml_cuda_cast<float>(x[i0*sx0 + ih*sx1 + it*sx2]);
+            float wv;
+            if constexpr (gated) {
+                wv = 1.0f / (1.0f + expf(-ggml_cuda_cast<float>(weights[i0*sw0 + ih*sw1 + it*sw2])));
+            } else {
+                wv = ggml_cuda_cast<float>(weights[ih*sw0 + it*sw1]);
+            }
+            sum += xv * wv;
         }
-        sum += xv * wv;
-    }
 
-    dst[i0*sd0 + it*sd1] = ggml_cuda_cast<T>(scale * sum);
+        dst[i0*sd0 + it*sd1] = ggml_cuda_cast<T>(scale * sum);
+    }
 }
 
 // gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp
@@ -173,34 +174,35 @@ static __global__ void dsv4_hc_post(
         float gate_scale_in,
         float gate_scale_out) {
     ggml_cuda_pdl_lc();
-    const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t nr = n_embd * hc * n_tokens;
+    // one block row per stream of a token (the grid wraps beyond its y limit), so no thread divides by n_embd
+    const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
 
-    if (ir >= nr) {
+    if (i0 >= n_embd) {
         return;
     }
 
     ggml_cuda_pdl_sync();
 
-    const int64_t i0   = ir % n_embd;
-    const int64_t idst = (ir / n_embd) % hc;
-    const int64_t it   = ir / (n_embd * hc);
+    for (int64_t is = blockIdx.y; is < hc * n_tokens; is += gridDim.y) {
+        const int64_t idst = is % hc;
+        const int64_t it   = is / hc;
 
-    float p = ggml_cuda_cast<float>(post[idst*sp0 + it*sp1]);
-    if constexpr (gated) {
-        p = gate_scale_out * (1.0f / (1.0f + expf(-(gate_scale_in * p))));
-    }
-
-    float sum = ggml_cuda_cast<float>(x[i0*sx0 + it*sx1]) * p;
-    if constexpr (has_comb) {
-        for (int64_t isrc = 0; isrc < hc; ++isrc) {
-            sum += ggml_cuda_cast<float>(residual[i0*sr0 + isrc*sr1 + it*sr2]) * ggml_cuda_cast<float>(comb[idst*sc0 + isrc*sc1 + it*sc2]);
+        float p = ggml_cuda_cast<float>(post[idst*sp0 + it*sp1]);
+        if constexpr (gated) {
+            p = gate_scale_out * (1.0f / (1.0f + expf(-(gate_scale_in * p))));
         }
-    } else {
-        sum += ggml_cuda_cast<float>(residual[i0*sr0 + idst*sr1 + it*sr2]);
-    }
 
-    dst[i0*sd0 + idst*sd1 + it*sd2] = ggml_cuda_cast<T>(sum);
+        float sum = ggml_cuda_cast<float>(x[i0*sx0 + it*sx1]) * p;
+        if constexpr (has_comb) {
+            for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                sum += ggml_cuda_cast<float>(residual[i0*sr0 + isrc*sr1 + it*sr2]) * ggml_cuda_cast<float>(comb[idst*sc0 + isrc*sc1 + it*sc2]);
+            }
+        } else {
+            sum += ggml_cuda_cast<float>(residual[i0*sr0 + idst*sr1 + it*sr2]);
+        }
+
+        dst[i0*sd0 + idst*sd1 + it*sd2] = ggml_cuda_cast<T>(sum);
+    }
 }
 
 // fused dst = scale_out*sigmoid(x*scale_in + base) + bias_out
@@ -311,10 +313,9 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     const float scale = ggml_get_op_params_f32(dst, 0);
     const bool  gated = ggml_get_op_params_i32(dst, 1) != 0;
 
-    const int block_size = 256;
-    const int64_t nr = n_embd * n_tokens;
+    const int block_size = (int) std::min<int64_t>(256, GGML_PAD(n_embd, 32));
     const dim3 block_dims(block_size, 1, 1);
-    const dim3 grid_dims((nr + block_size - 1) / block_size, 1, 1);
+    const dim3 grid_dims((n_embd + block_size - 1) / block_size, std::min<int64_t>(n_tokens, 65535), 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
     auto kernel = gated ? dsv4_hc_pre<true, T> : dsv4_hc_pre<false, T>;
@@ -374,10 +375,9 @@ static void dsv4_hc_post_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const int64_t n_tokens = x->ne[1];
     const int64_t hc       = residual->ne[1];
 
-    const int block_size = 256;
-    const int64_t nr = n_embd * hc * n_tokens;
+    const int block_size = (int) std::min<int64_t>(256, GGML_PAD(n_embd, 32));
     const dim3 block_dims(block_size, 1, 1);
-    const dim3 grid_dims((nr + block_size - 1) / block_size, 1, 1);
+    const dim3 grid_dims((n_embd + block_size - 1) / block_size, std::min<int64_t>(hc * n_tokens, 65535), 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
     auto kernel = comb ? (gated ? dsv4_hc_post<true,  true, T> : dsv4_hc_post<true,  false, T>)
