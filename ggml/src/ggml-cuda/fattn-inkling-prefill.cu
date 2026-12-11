@@ -399,6 +399,9 @@ bool ggml_cuda_flash_attn_ext_inkling_prefill(ggml_backend_cuda_context & ctx, g
 
     const int64_t n_kv = K->ne[1], n_q = Q->ne[1];
     const int qt = n_q % 128 == 0 ? 128 : n_q % 64 == 0 ? 64 : n_q % 32 == 0 ? 32 : 0;
+    // GGML_CUDA_FATTN_INKLING_PREFILL_GRID: 0 (default) the fixed split rule below; 2 for n_kv > 4096, the split count that
+    // minimizes the passes of workgroups over the WGPs (one fits per WGP), e.g. 3 instead of 2 at a 512-token ubatch.
+    static const int grid_mode = fp_env("GGML_CUDA_FATTN_INKLING_PREFILL_GRID", 0);
     const bool f16_direct = K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
         K->nb[2] == FP_D*2 && K->nb[1] == FP_HKV*FP_D*2 && V->nb[2] == FP_D*2 && V->nb[1] == K->nb[1] &&
         (uintptr_t) K->data % 16 == 0 && (uintptr_t) V->data % 16 == 0;
@@ -445,8 +448,21 @@ bool ggml_cuda_flash_attn_ext_inkling_prefill(ggml_backend_cuda_context & ctx, g
     // short contexts (sliding-window layers, shallow depth): one split and the band bias path (fa_prefill3.hip measurements)
     static const int band_max_kv = fp_env("GGML_CUDA_FATTN_INKLING_BAND_MAX_KV", 16384);
     const bool band = n_kv <= band_max_kv;
-    const int splits = n_kv > 4096 ? FP_SPLITS : 1;
-    const int n_kt = (int) (n_kv/FP_KT), kps = (n_kt + splits - 1)/splits;
+    const int n_kt = (int) (n_kv/FP_KT);
+    int splits = n_kv > 4096 ? FP_SPLITS : 1;
+    if (grid_mode == 2 && n_kv > 4096) {
+        // one 768-thread workgroup fits per WGP (VGPRs, LDS); a call costs ~ceil(wg*s/n_wgp)/s passes over the keys.
+        // Take the split count with the fewest passes, the smallest one within 5% of the best.
+        const int n_wgp = std::max(1, ggml_cuda_info().devices[ctx.device].nsm/2);
+        const int wg = (int) (n_q/qt)*FP_HKV;
+        double best = 1e30; int s_best = splits;
+        for (int s = 1; s <= 8 && s <= n_kt/8; ++s) best = std::min(best, double((wg*s + n_wgp - 1)/n_wgp)/s);
+        for (int s = 1; s <= 8 && s <= n_kt/8; ++s) {
+            if (double((wg*s + n_wgp - 1)/n_wgp)/s <= best*1.05) { s_best = s; break; }
+        }
+        splits = s_best;
+    }
+    const int kps = (n_kt + splits - 1)/splits;
     ggml_cuda_pool_alloc<uint8_t> flags(ctx.pool(), (size_t) n_kt*(n_q/16));
     ggml_cuda_pool_alloc<float>   pO(ctx.pool(), (size_t) splits*FP_HQ*n_q*FP_D);
     ggml_cuda_pool_alloc<float2>  pml(ctx.pool(), (size_t) splits*FP_HQ*n_q);
