@@ -77,6 +77,8 @@ All are environment variables read once per process. Unset means the default.
 | `GGML_CUDA_MMID_ROUTE_STATS` | off | `1`: per-shape histogram of experts touched by small `MUL_MAT_ID` batches, printed at exit (synchronizes the stream) | leave unset |
 | `LLAMA_SPEC_NGRAM_RS` | off | `1`: keep recurrent rollback states for the longest n-gram draft too (hybrid/recurrent targets) | leave unset |
 | `LLAMA_SPEC_HYB_DM_ADAPT`, `LLAMA_SPEC_HYB_NG_GROW`, `LLAMA_SPEC_HYB_NG_CAP` | off | hybrid n-gram + draft-model heuristics: `K,thr,n` cuts draft-model drafts to n when the rolling acceptance over K steps is below thr; `c0,cmax` grows the n-gram cap from c0 to cmax on full accepts; `N` fixed n-gram cap | leave unset |
+| `GGML_CUDA_GET_ROWS_SHORT` | off | `1`: `GET_ROWS` of at least 1024 float rows of at most 1024 values copies 4096 values per block instead of one row per block (the pooled keys of a k-pool indexer); a copy, bit-identical; 1.3-1.8x faster in the op benchmark | leave unset |
+| `LLAMA_DSPARK_TOPK_LOG` | off | `<path>`: append the DSpark draft's top-3 ids and probabilities per drafted position and the server's verify results to the file (turns off the draft's backend sampling) | leave unset |
 | `GGML_CUDA_FATTN_INKLING_DEBUG`, `GGML_CUDA_INKLING_MOE_DEBUG` | off | log which calls the dedicated kernels take or reject | leave unset |
 
 `GGML_CUDA_DISABLE_FUSION=1` (upstream) turns off every fusion. The J=16 `MUL_MAT_ID` tile choice on RDNA 3.5 has no
@@ -85,6 +87,9 @@ switch. With every switch above at `0` the fork's dedicated kernels are bypassed
 
 Upstream's few-row MMQ (#32224, WMMA on RDNA 3.5) is chosen before MMVQ/MMQ for small batches where it applies, so the
 `GGML_CUDA_MMID_Q8_MMQ_MIN` crossover only matters for the batches it does not take.
+
+`llama-routing-dump` (examples/routing-dump) is a separate binary that writes the MoE router's top-k expert ids and
+weights of every layer visit to `ROUTING_DUMP`; PATCHSERIES.md series 15 has the format.
 
 ## Always on, without a switch
 

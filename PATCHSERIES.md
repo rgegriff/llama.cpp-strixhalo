@@ -1,6 +1,6 @@
 # Patch series of this fork
 
-Base: upstream `42db93ea2`. The fork is 39 commits in 13 series, ordered so that the generic, low-risk changes come
+Base: upstream `42db93ea2`. The fork is 52 commits in 18 series (0-17), ordered so that the generic, low-risk changes come
 first and each feature series can be dropped or replaced on its own when upstream absorbs it. Titles follow
 upstream's `<module> : <title>` / `CUDA: ...` / `HIP: ...` style. FORK.md has the full table of runtime switches.
 
@@ -33,6 +33,9 @@ How to use this when upstream moves:
 | 12 | docs (FORK.md, FORK-QSA.md, this file) | 1 | all |
 | 13 | kernel-research (out of tree) | 1 | - |
 | 14 | qwen4exp prompt batches on RDNA 3.5 | 7 | - (added on top after the reshape; its docs commit touches FORK.md) |
+| 15 | analysis tools (routing dump, DSpark top-k log) | 2 | - (added on top on 2026-12-11) |
+| 16 | get_rows for many short rows | 2 | - |
+| 17 | kernel-research: Inkling 2 DSpark notes, docs | 2 | 13 (same directory); the docs commit touches FORK.md and this file |
 
 ## 0. Upstream backport
 
@@ -302,3 +305,45 @@ Upstreamability gaps: the conv-state and MoE-reduction changes are generic and t
 NVIDIA numbers); the bf16 depthwise conv needs Vulkan/Metal parity or a fallback note; `GGML_CUDA_BF16_WMMA` is an
 RDNA 3.5 tuning switch and would have to become a table entry in the matmul selection.
 
+## 15. Analysis tools
+
+Added on 2026-12-11 from old experiment branches (inkling-routing, inkling-tree).
+
+- `speculative : dspark : draft top-3 and verify log (LLAMA_DSPARK_TOPK_LOG, default off)`
+- `examples : llama-routing-dump: MoE top-k expert ids and weights per layer visit`
+
+`LLAMA_DSPARK_TOPK_LOG=<path>` appends one line per DSpark draft (`D <pos>`, then the top-3 `id:p` of each drafted
+position, from the host logits, so the draft's backend sampling is off while it is set) and one per server verify
+(`V <n_accepted> <n_draft> <target token>`): the data for bounding what tree speculation would gain.
+`llama-routing-dump` is a separate binary: `ROUTING_DUMP=<file> llama-routing-dump -m <model> -f <prompt> -n <tokens>`
+writes the router's top-k ids and weights of every layer visit (each pass of a looped core separately), prefill
+and greedy decode, as int32 records `{phase, il, kind, k, n_tokens}` + values. `ROUTING_WNAME` picks the weights tensor
+(default `ffn_moe_weights_norm`).
+
+Tests: none (logging only; both exercised once on Inkling 2 Mini when added).
+
+Upstreamability gaps: out of tree for good. The top-k log is an environment-variable file log in `common/` and the
+server; upstream would want it in the speculative stats or a debug flag. The routing dump would fit as an
+`eval-callback`-style example only with a documented output format and a reader script.
+
+## 16. get_rows for many short rows
+
+Added on 2026-12-11 from the branch qsa-rocm-getrows-exp.
+
+- `tests : test-backend-ops: GET_ROWS with many short rows`
+- `CUDA: get_rows: several short rows per block (GGML_CUDA_GET_ROWS_SHORT, default off)`
+
+Tests: `-o GET_ROWS` (with and without the switch), `perf -o GET_ROWS` for the 128-value cases. A copy, so
+bit-identical. 1.3-1.8x faster at 4096..32768 rows of 128 values in the op benchmark; the gain per decode step in
+qwen4exp (one gather of n_kv/4 pooled keys per QSA layer, FORK-QSA.md "Limits") is not measured yet, hence off.
+
+Upstreamability gaps: generic and small; upstream would want it without a switch, chosen by row length and count,
+with NVIDIA numbers and a look at the quantized paths (only float sources take it).
+
+## 17. kernel-research notes and docs
+
+- `kernel-research : Inkling 2 DSpark draft head: the reference forward` (`kernel-research/dspark-inkling/NOTES.md`)
+- `docs : PATCHSERIES.md and FORK.md for series 15-17`
+
+The fork's own port of the Inkling 2 DSpark head (a dflash backbone written before upstream's #32218) is not carried:
+upstream's converter and graph are what the fork drafts with. Only its analysis of the reference forward is kept.
