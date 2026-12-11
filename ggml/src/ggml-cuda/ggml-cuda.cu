@@ -5029,9 +5029,17 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32) &&
                    op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
                    ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) && ggml_is_contiguous(op);
-        case GGML_OP_CONV_2D_DW:
-            return (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32) &&
+        case GGML_OP_CONV_2D_DW: {
+            // GGML_CUDA_CONV_2D_DW_BF16=0: no bf16 kernels, a model that probes for them (the PLE conv of qwen4exp) then
+            // keeps its im2col + mul_mat form
+            static const bool bf16_kernel = [] {
+                const char * e = getenv("GGML_CUDA_CONV_2D_DW_BF16");
+                return e == nullptr || atoi(e) != 0;
+            }();
+            return (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32 ||
+                    (op->src[0]->type == GGML_TYPE_BF16 && bf16_kernel)) &&
                    op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
+        }
         case GGML_OP_CONV_TRANSPOSE_2D:
             return (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32) && op->src[1]->type == GGML_TYPE_F32;
         case GGML_OP_POOL_1D:
