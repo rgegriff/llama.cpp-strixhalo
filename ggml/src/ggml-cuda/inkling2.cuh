@@ -60,3 +60,8 @@ void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor *
 // relative-position bias: dst[j, c] = w[:, j] . r[:, c] - s[c] for the rows j of w, -s[c] for the zero rows padded after them
 void ggml_cuda_op_rel_bias(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * r, const ggml_tensor * s,
         ggml_tensor * dst);
+
+// GGML_CUDA_INKLING_F32_GEMM=2 (default off): f32 x f32 matmuls of 2-D contiguous operands with 32..4096 src1 columns
+// (Inkling 2: the loop controllers at prefill; not the MoE router) run as an LDS-tiled fp32 kernel with a deterministic
+// split-K, instead of the BLAS path. Returns false when the call is not taken.
+bool ggml_cuda_inkling_f32_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);

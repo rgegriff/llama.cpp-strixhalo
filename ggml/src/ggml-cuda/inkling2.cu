@@ -602,7 +602,134 @@ void ggml_cuda_op_rel_bias(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     CUDA_CHECK(cudaGetLastError());
 }
 
-    const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, ctx.stream());
-    ggml_cuda_kernel_launch(rel_bias_f32, params,
-            (const float *) w->data, (const float *) r->data, (const float *) s->data, (float *) dst->data, K, (int) w->ne[1], nrows, ncols);
+// ---------------------------------------------------------------------------------------------------------------------
+// F32 GEMM for the small f32 weights of Inkling 2 (loop controller down/gain/forget, MoE router) at prefill:
+//   dst[n][m] = sum_k A[m][k] * B[n][k],  A = src0 [M rows of K], B = src1 [N rows of K], dst [N rows of M].
+// A block computes 64 m x 64 n, 256 threads with 4x4 outputs each (4 consecutive m, so float4 LDS reads and stores),
+// K staged through LDS 16 at a time. Split-K writes partial sums to a buffer that a second kernel adds in split order,
+// so the result is deterministic.
+#define INK_GT 64
+#define INK_GK 32
+template <bool VEC>
+static __global__ void __launch_bounds__(64) ink_f32_gemm(const float * __restrict__ A, int64_t lda, const float * __restrict__ B, int64_t ldb,
+        float * __restrict__ C, int64_t ldc, const int M, const int N, const int K, const int k_per_split) {
+    // 64 threads, 8x8 outputs each: m = 4tx + {0..3} and 32 + 4tx + {0..3}, the same for n with ty
+    __shared__ float4 As[INK_GK][INK_GT/4 + 1];
+    __shared__ float4 Bs[INK_GK][INK_GT/4 + 1];
+    const int t = threadIdx.x, tx = t % 8, ty = t / 8;
+    const int m0 = blockIdx.x*INK_GT, n0 = blockIdx.y*INK_GT;
+    const int kb = blockIdx.z*k_per_split, ke = min(K, kb + k_per_split);
+    float acc[8][8] = {};
+    const int lr = t/8, lk = (t%8)*4;   // rows lr + 8h (h 0..7), k lk..lk+3
+    for (int k0 = kb; k0 < ke; k0 += INK_GK) {
+#pragma unroll
+        for (int h = 0; h < 8; ++h) {
+            const int r = lr + 8*h, k = k0 + lk;
+            float a[4], b[4];
+            if (VEC && k + 3 < ke) {
+                const float4 av = m0 + r < M ? *(const float4 *) (A + (int64_t) (m0 + r)*lda + k) : make_float4(0, 0, 0, 0);
+                const float4 bv = n0 + r < N ? *(const float4 *) (B + (int64_t) (n0 + r)*ldb + k) : make_float4(0, 0, 0, 0);
+                a[0] = av.x; a[1] = av.y; a[2] = av.z; a[3] = av.w;
+                b[0] = bv.x; b[1] = bv.y; b[2] = bv.z; b[3] = bv.w;
+            } else {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    a[e] = (m0 + r < M && k + e < ke) ? A[(int64_t) (m0 + r)*lda + k + e] : 0.0f;
+                    b[e] = (n0 + r < N && k + e < ke) ? B[(int64_t) (n0 + r)*ldb + k + e] : 0.0f;
+                }
+            }
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                ((float *) &As[lk + e][0])[r] = a[e];
+                ((float *) &Bs[lk + e][0])[r] = b[e];
+            }
+        }
+        __syncthreads();
+#pragma unroll 8
+        for (int kk = 0; kk < INK_GK; ++kk) {
+            const float4 a0 = As[kk][tx], a1 = As[kk][tx + 8], b0 = Bs[kk][ty], b1 = Bs[kk][ty + 8];
+            const float aa[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+            const float bb[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[j][i] = fmaf(aa[i], bb[j], acc[j][i]);
+        }
+        __syncthreads();
+    }
+    float * Cz = C + (int64_t) blockIdx.z*N*ldc;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int n = n0 + ty*4 + (j % 4) + 32*(j / 4);
+        if (n >= N) continue;
+#pragma unroll
+        for (int hm = 0; hm < 2; ++hm) {
+            const int m = m0 + tx*4 + 32*hm;
+            if (VEC && m + 3 < M) {
+                *(float4 *) (Cz + (int64_t) n*ldc + m) = make_float4(acc[j][4*hm], acc[j][4*hm + 1], acc[j][4*hm + 2], acc[j][4*hm + 3]);
+            } else {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) if (m + i < M) Cz[(int64_t) n*ldc + m + i] = acc[j][4*hm + i];
+            }
+        }
+    }
+}
+
+static __global__ void ink_f32_gemm_reduce(const float * __restrict__ P, int splits, int64_t plane, float * __restrict__ C,
+        const int M, const int N, int64_t ldc) {
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= (int64_t) M*N) return;
+    const int64_t n = i / M, m = i % M;
+    float s = 0.0f;
+    for (int z = 0; z < splits; ++z) s += P[z*plane + n*M + m];
+    C[n*ldc + m] = s;
+}
+
+bool ggml_cuda_inkling_f32_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    // GGML_CUDA_INKLING_F32_GEMM=2 (any non-zero value): every eligible matmul but the MoE router, whose logits pick the
+    // experts, so a different summation order can flip a near-tied choice
+    static const int mode = [] { const char * e = getenv("GGML_CUDA_INKLING_F32_GEMM"); return e ? atoi(e) : 0; }();
+    if (mode == 0 || strncmp(dst->name, "ffn_moe_logits", 14) == 0) {
+        return false;
+    }
+    if (src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t K = src0->ne[0], M = src0->ne[1], N = src1->ne[1];
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || src1->ne[0] != K ||
+            dst->ne[0] != M || dst->ne[1] != N || dst->ne[2] != 1 || dst->ne[3] != 1) {
+        return false;
+    }
+    if (N < 32 || N > 4096 || M < 32 || K < 16 || K > (1 << 20) || M > (1 << 20) ||
+            src0->nb[0] != 4 || src1->nb[0] != 4 || dst->nb[0] != 4 || src0->nb[1] % 4 || src1->nb[1] % 4 || dst->nb[1] % 4) {
+        return false;
+    }
+    const int64_t lda = src0->nb[1]/4, ldb = src1->nb[1]/4, ldc = dst->nb[1]/4;
+    const int gm = (int) ((M + INK_GT - 1)/INK_GT), gn = (int) ((N + INK_GT - 1)/INK_GT);
+    const int n_cu = ggml_cuda_info().devices[ctx.device].nsm;
+    int splits = 1;
+    if (gm*gn < 4*n_cu) {
+        splits = (int) std::min<int64_t>((4*n_cu + gm*gn - 1)/(gm*gn), K/128);
+        splits = std::max(1, std::min(splits, 32));
+    }
+    int kps = (int) ((K + splits - 1)/splits);
+    kps = (kps + INK_GK - 1)/INK_GK*INK_GK;
+    splits = (int) ((K + kps - 1)/kps);
+    cudaStream_t st = ctx.stream();
+    const bool vec = lda % 4 == 0 && ldb % 4 == 0 && ldc % 4 == 0 && M % 4 == 0 && (uintptr_t) src0->data % 16 == 0 &&
+        (uintptr_t) src1->data % 16 == 0 && (uintptr_t) dst->data % 16 == 0;
+    const auto kern = vec ? ink_f32_gemm<true> : ink_f32_gemm<false>;
+    if (splits == 1) {
+        kern<<<dim3(gm, gn, 1), 64, 0, st>>>((const float *) src0->data, lda, (const float *) src1->data, ldb,
+                (float *) dst->data, ldc, (int) M, (int) N, (int) K, kps);
+    } else {
+        ggml_cuda_pool_alloc<float> part(ctx.pool(), (size_t) splits*M*N);
+        kern<<<dim3(gm, gn, splits), 64, 0, st>>>((const float *) src0->data, lda, (const float *) src1->data, ldb,
+                part.ptr, M, (int) M, (int) N, (int) K, kps);
+        const int64_t n_el = M*N;
+        ink_f32_gemm_reduce<<<(unsigned) ((n_el + 255)/256), 256, 0, st>>>(part.ptr, splits, (int64_t) M*N, (float *) dst->data,
+                (int) M, (int) N, ldc);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
 }
