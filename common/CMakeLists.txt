@@ -110,6 +110,8 @@ add_library(${TARGET}
     sampling.cpp
     sampling.h
     speculative.cpp
+    suffix-draft.cpp
+    suffix-draft.h
     speculative.h
     subproc.cpp
     subproc.h
