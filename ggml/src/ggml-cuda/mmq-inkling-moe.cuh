@@ -22,3 +22,9 @@ void ggml_cuda_mmq_inkling_moe(
         ggml_cuda_mm_id_tile_spec * tile_spec, float * dst,
         int64_t ne00, int64_t ne01, int64_t ne02, int64_t n_tokens, int64_t n_expert_used,
         int64_t nb01, int64_t nb02, int64_t s1, int ntj, cudaStream_t stream);
+
+// GGML_CUDA_INKLING_Q8_DENSE=1 (default off): dense Q8_0 MUL_MAT (no fusion, rows % 128, >= 64 columns) on RDNA3.5
+// through a WMMA kernel built like the MoE one, after mul_mat_q's Q8_1_MMQ quantization of src1.
+bool ggml_cuda_mmq_inkling_q8_dense_applies(ggml_type type, int cc, int64_t ne00, int64_t ne01, int64_t ne11, ggml_prec prec_src1, bool has_fusion);
+void ggml_cuda_mmq_inkling_q8_dense(const char * x, const char * y_q8, float * dst, int64_t ne00, int64_t ne01, int64_t ne11,
+        int64_t nb01, int64_t s1, cudaStream_t stream);
