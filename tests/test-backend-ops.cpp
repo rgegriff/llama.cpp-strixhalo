@@ -13312,6 +13312,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 1, 8, 2, 1, 1, false));
+    // many short rows: the pooled keys of a k-pool indexer
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        test_cases.emplace_back(new test_get_rows(type, 128, 70000, 16384, 1, 1, false));
+        test_cases.emplace_back(new test_get_rows(type, 100, 5000,   1025, 1, 1, false));
+        test_cases.emplace_back(new test_get_rows(type, 128, 70000, 16384, 1, 1, true));
+    }
     // many short rows: one work-group per row pushes the launch range above INT_MAX work-items;
     // keep rows minimal (2 cols for float, one block for quants) so dst stays small
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32,  2, 64, 8500000, 1, 1, false));
@@ -17081,6 +17087,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
     for (int r : {1, 2048}) {
         test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, 2560, 65536, r, 1, 1, false));
+    }
+    // many short rows: the pooled keys of a k-pool indexer (one row of 128 per 4 cells; GGML_CUDA_GET_ROWS_SHORT)
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        for (int r : {4096, 16384, 32768}) {
+            test_cases.emplace_back(new test_get_rows(type, 128, 4*r, r, 1, 1, false));
+        }
     }
 
     // LoRA at prefill: B is [rank, n_out], so K = rank
