@@ -4,6 +4,7 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 
+#include <algorithm>
 #include <map>
 #include <cassert>
 #include <cerrno>
@@ -250,7 +251,7 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
         if (it == ctx_map.end()) {
             // add a new context
             ggml_init_params params = {
-                /*.mem_size   =*/ n_tensors*ggml_tensor_overhead(),
+                /*.mem_size   =*/ 2*n_tensors*ggml_tensor_overhead(), // and the stacked lora_a
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -383,6 +384,95 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
         adapter.ab_map[name] = llama_adapter_lora_weight(tensor_a, tensor_b);
     }
 
+    // stack the lora_a matrices of the weights that read the same input
+    // LLAMA_LORA_CAT_A: 0 = off, 1 = the groups known for the architecture (default), or a comma separated list of
+    // tensor names within a layer ("attn_q,attn_k,attn_v") for one group per layer
+    // the graph only shares the stacked matmul between weights that are given the same input tensor
+    std::vector<std::pair<ggml_tensor *, std::vector<std::string>>> cat_groups; // stacked tensor, its members in row order
+    {
+        const char * env = getenv("LLAMA_LORA_CAT_A");
+        std::string list = env ? env : "1";
+        if (list == "1") {
+            switch (model.arch) {
+                case LLM_ARCH_INKLING2:
+                case LLM_ARCH_INKLING2_LOOP:
+                    // the query input of the layer; the key and value inputs differ in full-attention layers
+                    list = "attn_q,attn_rel,attn_sink_proj,attn_gate";
+                    break;
+                default:
+                    list = "0";
+                    break;
+            }
+        }
+
+        std::map<std::string, std::vector<std::string>> members; // "blk.N." -> names, in the order of the list
+        if (list != "0" && !list.empty()) {
+            std::stringstream ss(list);
+            std::string item;
+            while (std::getline(ss, item, ',')) {
+                for (auto & it : adapter.ab_map) {
+                    const std::string & name = it.first;
+                    const std::string suffix = "." + item + ".weight";
+                    if (name.rfind("blk.", 0) != 0 || !str_endswith(name, suffix)) {
+                        continue;
+                    }
+                    const std::string prefix = name.substr(0, name.size() - suffix.size() + 1);
+                    if (prefix.find('.', 4) != prefix.size() - 1) {
+                        continue; // not "blk.N."
+                    }
+                    auto & group = members[prefix];
+                    if (std::find(group.begin(), group.end(), name) == group.end()) {
+                        group.push_back(name);
+                    }
+                }
+            }
+        }
+
+        for (auto & it : members) {
+            // only plain matrices of one type, input width and buffer type can share a matmul
+            std::vector<std::string> group;
+            const llama_adapter_lora_weight * first = nullptr;
+            ggml_backend_buffer_type_t buft_first = nullptr;
+            int64_t n_rows = 0;
+            for (const auto & name : it.second) {
+                const llama_adapter_lora_weight & w = adapter.ab_map.at(name);
+                auto * buft = ggml_backend_buffer_get_type(model.get_tensor(name.c_str())->buffer);
+                for (auto & ex : buft_extra) {
+                    if (ex == buft) {
+                        buft = nullptr; // on the CPU fallback
+                    }
+                }
+                if (buft == nullptr || ggml_n_dims(w.a) > 2 || ggml_n_dims(w.b) > 2) {
+                    continue;
+                }
+                if (first == nullptr) {
+                    first      = &w;
+                    buft_first = buft;
+                } else if (w.a->type != first->a->type || w.a->ne[0] != first->a->ne[0] || buft != buft_first) {
+                    continue;
+                }
+                group.push_back(name);
+                n_rows += w.a->ne[1];
+            }
+            if (group.size() < 2) {
+                continue;
+            }
+            ggml_tensor * a_cat = ggml_new_tensor_2d(ctx_for_buft(buft_first), first->a->type, first->a->ne[0], n_rows);
+            ggml_format_name(a_cat, "%slora_a_cat", it.first.c_str());
+            int64_t row = 0;
+            for (const auto & name : group) {
+                llama_adapter_lora_weight & w = adapter.ab_map.at(name);
+                w.a_cat     = a_cat;
+                w.a_cat_row = row;
+                row += w.a->ne[1];
+            }
+            cat_groups.emplace_back(a_cat, std::move(group));
+        }
+        if (!cat_groups.empty()) {
+            LLAMA_LOG_INFO("%s: stacked the lora_a of %zu groups of weights (%s)\n", __func__, cat_groups.size(), list.c_str());
+        }
+    }
+
     // allocate tensors / buffers and zero
     {
         adapter.ctxs.reserve(ctx_map.size());
@@ -417,6 +507,10 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
             auto orig = ab_map[it.first];
             auto dev  = it.second;
             set_tensor(orig.a, dev.a);
+            if (dev.a_cat) {
+                // read_buf holds lora_a
+                ggml_backend_tensor_set(dev.a_cat, read_buf.data(), dev.a_cat_row*ggml_row_size(dev.a->type, dev.a->ne[0]), ggml_nbytes(dev.a));
+            }
             set_tensor(orig.b, dev.b);
         }
     }
