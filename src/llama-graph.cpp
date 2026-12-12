@@ -1905,6 +1905,18 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
     return s;
 }
 
+// LLAMA_LORA_UNIT_SCALE_SKIP=0 keeps the SCALE node of a LoRA delta whose scale is exactly 1 (default: no node, same values)
+static ggml_tensor * llm_lora_scale(ggml_context * ctx, ggml_tensor * delta, float scale) {
+    static const bool skip_unit = [] {
+        const char * env = getenv("LLAMA_LORA_UNIT_SCALE_SKIP");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (skip_unit && scale == 1.0f) {
+        return delta;
+    }
+    return ggml_scale(ctx, delta, scale);
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur) const {
@@ -1932,7 +1944,7 @@ ggml_tensor * llm_graph_context::build_lora_mm(
                 ggml_mul_mat(ctx0, lw->a, cur)
                 );
 
-        ab_cur = ggml_scale(ctx0, ab_cur, scale);
+        ab_cur = llm_lora_scale(ctx0, ab_cur, scale);
         res = ggml_add(ctx0, res, ab_cur);
     }
 
@@ -2016,7 +2028,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
                 ids
                 );
 
-        ab_cur = ggml_scale(ctx0, ab_cur, scale);
+        ab_cur = llm_lora_scale(ctx0, ab_cur, scale);
         res = ggml_add(ctx0, res, ab_cur);
     }
 
@@ -2908,7 +2920,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
             const float adapter_scale = lora.second;
             const float scale = lw->get_scale(lora.first->alpha, adapter_scale);
 
-            ggml_tensor * inpL_delta = ggml_scale(ctx0, ggml_mul_mat(
+            ggml_tensor * inpL_delta = llm_lora_scale(ctx0, ggml_mul_mat(
                         ctx0, lw->b, // non-transposed lora_b
                         ggml_get_rows(ctx0, lw->a, ids)
                         ), scale);
