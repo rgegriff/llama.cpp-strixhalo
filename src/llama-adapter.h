@@ -54,6 +54,10 @@ struct llama_adapter_lora_weight {
     ggml_tensor * a_cat     = nullptr;
     int64_t       a_cat_row = 0;
 
+    // the base weight with the delta of this adapter alone at adapter scale 1 added (LLAMA_LORA_MERGE), or nullptr:
+    // a graph in which this is the only adapter of the weight, at scale 1, multiplies with it and adds no delta
+    ggml_tensor * merged = nullptr;
+
     // get actual scale based on rank and alpha
     float get_scale(float alpha, float adapter_scale) const {
         const float rank  = (float) b->ne[0];
