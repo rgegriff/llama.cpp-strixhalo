@@ -1475,6 +1475,14 @@ private:
             return false;
         }
 
+        // --lora-init-without-apply: the adapters start at scale 0, as documented. A request without a "lora" field
+        // takes the scales of this list, so without this the flag has no effect on the server.
+        if (params_base.lora_init_without_apply) {
+            for (auto & la : params_base.lora_adapters) {
+                la.scale = 0.0f;
+            }
+        }
+
         if (ctx_tgt == nullptr) {
             SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
             return false;
