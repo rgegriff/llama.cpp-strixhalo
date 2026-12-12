@@ -2281,6 +2281,7 @@ int llama_bench(int argc, char ** argv) {
     std::vector<cmd_params_instance> params_instances = get_cmd_params_instances(params);
 
     llama_model *               lmodel    = nullptr;
+    llama_adapter_lora *        bench_lora = nullptr;
     const cmd_params_instance * prev_inst = nullptr;
 
     // store the llama_context state at the previous depth that we performed a test
@@ -2344,9 +2345,21 @@ int llama_bench(int argc, char ** argv) {
                 return 1;
             }
             prev_inst = &inst;
+            // LLAMA_BENCH_LORA=<adapter.gguf> attaches a LoRA to every context of this model,
+            // LLAMA_BENCH_LORA_SCALE=<float> sets its scale (default 1)
+            if (const char * lp = getenv("LLAMA_BENCH_LORA"); lp && *lp) {
+                bench_lora = llama_adapter_lora_init(lmodel, lp);
+                if (!bench_lora) { fprintf(stderr, "%s: error: failed to load LoRA '%s'\n", __func__, lp); return 1; }
+                fprintf(stderr, "llama-bench: LoRA %s attached\n", lp);
+            }
         }
 
         llama_context * ctx = llama_init_from_model(lmodel, cparams);
+        if (ctx && bench_lora) {
+            const char * ls = getenv("LLAMA_BENCH_LORA_SCALE");
+            float scale = ls && *ls ? strtof(ls, nullptr) : 1.0f;
+            if (llama_set_adapters_lora(ctx, &bench_lora, 1, &scale) != 0) { fprintf(stderr, "LoRA set failed\n"); return 1; }
+        }
 
         // a model without memory reads a prompt in one ubatch
         const int n_tokens_max = std::max(inst.n_prompt, inst.n_depth);
