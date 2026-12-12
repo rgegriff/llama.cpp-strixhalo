@@ -1,6 +1,6 @@
 # Patch series of this fork
 
-Base: upstream `42db93ea2`. The fork is 52 commits in 18 series (0-17), ordered so that the generic, low-risk changes come
+Base: upstream `42db93ea2`. The fork is 60 commits in 19 series (0-18), ordered so that the generic, low-risk changes come
 first and each feature series can be dropped or replaced on its own when upstream absorbs it. Titles follow
 upstream's `<module> : <title>` / `CUDA: ...` / `HIP: ...` style. FORK.md has the full table of runtime switches.
 
@@ -36,6 +36,7 @@ How to use this when upstream moves:
 | 15 | analysis tools (routing dump, DSpark top-k log) | 2 | - (added on top on 2026-12-11) |
 | 16 | get_rows for many short rows | 2 | - |
 | 17 | kernel-research: Inkling 2 DSpark notes, docs | 2 | 13 (same directory); the docs commit touches FORK.md and this file |
+| 18 | LoRA adapters: cheaper deltas, merged copies, server switches | 8 | - (added on top on 2026-12-12; the docs commit touches FORK.md and this file) |
 
 ## 0. Upstream backport
 
@@ -347,3 +348,82 @@ with NVIDIA numbers and a look at the quantized paths (only float sources take i
 
 The fork's own port of the Inkling 2 DSpark head (a dflash backbone written before upstream's #32218) is not carried:
 upstream's converter and graph are what the fork drafts with. Only its analysis of the reference forward is kept.
+
+## 18. LoRA adapters
+
+Added on 2026-12-12. A rank-32 attention adapter on Inkling 2 Mini (7 matrices x 24 layers, each evaluated twice by the
+loop) cost 1344 extra dispatches per decoded token: 14% of the decode speed, 12-18% of a 4- or 8-token verify batch.
+
+- `llama-bench : attach a LoRA adapter from the environment (LLAMA_BENCH_LORA, LLAMA_BENCH_LORA_SCALE)`
+- `llama : lora: no SCALE node for a delta whose scale is 1 (LLAMA_LORA_UNIT_SCALE_SKIP, default on)`
+- `tests : test-backend-ops: matrix multiplication with a LoRA delta`
+- `llama : lora: one matmul for the lora_a of weights that share an input (LLAMA_LORA_CAT_A)`
+- `llama : lora: merged copies of the adapted weights (LLAMA_LORA_MERGE, default off)`
+- `server : --lora-init-without-apply starts the adapters at scale 0`
+- `server : keep the prompt cache across a change of the LoRA scales (LLAMA_SERVER_LORA_KEEP_CACHE, default off)`
+- `docs : PATCHSERIES.md and FORK.md for series 18`
+
+What each does:
+
+- Without the SCALE node the delta of a single token is `MUL_MAT(A, x)` and `MUL_MAT(B, .) + ADD`, which upstream's
+  mat-vec + bias fusion takes as one kernel: 672 extra dispatches per token instead of 1344. Same values.
+- `LLAMA_LORA_CAT_A` stacks, when the adapter is loaded, the `lora_a` of the weights of a layer that the graph gives the
+  same input (default: Inkling 2's query-side group `attn_q,attn_rel,attn_sink_proj,attn_gate`; `0` = off; or a comma
+  list of names for other models). A single-token graph computes the stacked product once and the `lora_b` matmuls
+  read views of it: 528 dispatches. The graph shares the product only between weights that are given the same input
+  tensor, so a wrong list costs time, not correctness. Batches keep the separate matmuls (the views of a batch are not
+  contiguous and the copies cost more than the matmuls). Same values.
+- `LLAMA_LORA_MERGE=f32|f16|q8_0` makes, when the adapter is loaded, a copy of every adapted matrix with the delta
+  added. A graph in which that adapter is the only one on the weight, at scale 1, multiplies with the copy and adds
+  nothing: the graph of the base model, with all of its fusions. Other scales and adapter mixes use the deltas as
+  before, scale 0 the base weights. `q8_0` (Q8_0 weights only) keeps each block's scale and rounds stochastically
+  with a fixed seed, because the delta of a fine-tune is mostly below the Q8_0 step of a weight that already sits on
+  the grid, and rounding to nearest returns the base weight (measured: the perplexity of the base model). `f16` and
+  `f32` hold the sum itself, but a float matrix is 2-4x the bytes of the Q8_0 one per decoded token.
+- `--lora-init-without-apply` did not do what its documentation says in llama-server: a request without a `lora`
+  field takes the scales of the loaded list, which stayed 1. The server now sets them to 0 when the flag is given.
+- `LLAMA_SERVER_LORA_KEEP_CACHE=1` makes `lora_should_clear_cache` always answer no, so the slot's tokens, the context
+  checkpoints and the host prompt cache survive a change of the adapter scales, in both directions (upstream keeps
+  them only for an aLoRA, whose adapter is trained for a base-model prefix). The reused part of the context is then
+  not what the new scales would have computed. An experiment switch.
+
+An adapter at scale 0 was already free: `llama_context::set_adapters_lora` never puts it in the graph's list.
+
+Measured on gfx1151, Inkling-2-Mini IQ4_NL-B + a rank-32 adapter on its 168 Q8_0 attention matrices, q8_0 KV,
+llama-bench, two rounds (t/s; base / adapter before / no SCALE / + stacked lora_a / merged f16 / merged q8_0):
+
+| shape | base | adapter at scale 0 | before | no SCALE | + stacked lora_a | merged f16 | merged q8_0 |
+|---|---|---|---|---|---|---|---|
+| tg128 | 36.1 | 36.2 | 31.1 | 32.7 | 33.2 | 28.8 | 35.9 |
+| tg128 @ d32768 | 30.3 | 30.3 | 26.2 | 27.8 | 28.2 | 24.0 | 30.2 |
+| pp4 @ d16384 | 80 | 81 | 66 | 68 | 68 | 71 | 77 |
+| pp8 @ d16384 | 129 | 129 | 113 | 118 | 116 | 120 | 127 |
+
+The pp rows are means of three 4- or 8-token batches with a standard deviation of about 10 t/s. tg128 has two modes
+per process about 5% apart (36.1 and 34.2 for the base model); the table has the fast mode of each arm.
+
+Logits (wikitext, 100 x 512): no SCALE and the stacked lora_a give the perplexity of the unchanged code to the last
+printed digit, also through llama-server for single tokens (160 tokens, top-10 logprobs bit-identical). An adapter at
+scale 0 gives the logits of the model without it. Merged copies against the unmerged adapter: mean KLD 0.0031 (f32),
+0.0033 (f16), 0.0032 (q8_0, stochastic), where the model without the adapter is at 0.0045 and Inkling 2's logits move
+by 0.003-0.005 under any change of the arithmetic (its MoE routing is discontinuous); on the CPU backend q8_0 and f32
+are 0.0022 and 0.0021 against 0.0038 without the adapter. Teacher-forced over 256 generated tokens of 10 prompts
+(llama-server, top-40 logprobs), the q8_0 copies are at 0.0036 from the unmerged adapter, a change of `-ub` at 0.0034 and
+the model without the adapter at 0.018. Free-running greedy generations still diverge after some tens of tokens, as
+they do for any change of the arithmetic. The merged f32 copy reproduces `W x + B (A x)` on a random
+vector to 5e-4 of the delta. A MoE-expert adapter (Qwen4-35B-A3B, `MUL_MAT_ID`) is untouched by the stacking and the
+merge and keeps its logits.
+
+Tests: `test-backend-ops -o LORA_DELTA` (the delta graph with and without SCALE, and through a view of a stacked
+product). No test of the load-time code.
+
+A fused kernel for the whole delta (`A x`, `B .`, scale, add in one launch, one or several blocks per token) was
+written and dropped: 36-40 us per launch against 4 + 2 us for the two mat-vec kernels, because the `A x` part then
+runs inside one compute unit per block.
+
+Upstreamability gaps: the SCALE skip is two lines and upstreamable. The stacked lora_a needs a way to know which
+weights share an input that is not a per-architecture name list, and is worth little where dispatches are cheap. The
+merged copies duplicate what `llama-export-lora` does offline; upstream would want them as an explicit API
+(`llama_adapter_lora_merge`) with the memory cost reported, and the stochastic Q8_0 rounding would need a case of its
+own. The `--lora-init-without-apply` fix is a plain bug fix for upstream. `LLAMA_SERVER_LORA_KEEP_CACHE` is an
+experiment switch and stays out of tree.
