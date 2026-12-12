@@ -49,6 +49,11 @@ struct llama_adapter_lora_weight {
     ggml_tensor * a = nullptr;
     ggml_tensor * b = nullptr;
 
+    // the lora_a rows of the weights of one layer that read the same input, stacked ([n_in, sum of the ranks]):
+    // one matmul computes the low-rank projections of the whole group, this weight's rows start at a_cat_row
+    ggml_tensor * a_cat     = nullptr;
+    int64_t       a_cat_row = 0;
+
     // get actual scale based on rank and alpha
     float get_scale(float alpha, float adapter_scale) const {
         const float rank  = (float) b->ne[0];

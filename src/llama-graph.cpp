@@ -1917,6 +1917,26 @@ static ggml_tensor * llm_lora_scale(ggml_context * ctx, ggml_tensor * delta, flo
     return ggml_scale(ctx, delta, scale);
 }
 
+ggml_tensor * llm_graph_context::build_lora_a_mm(
+        const llama_adapter_lora_weight * lw,
+                            ggml_tensor * cur) const {
+    // a single token only: in a batch the rows of one weight are not contiguous in the stacked result and the copy
+    // costs more than the matmul it saves
+    if (lw->a_cat == nullptr || ggml_n_dims(cur) > 1) {
+        return ggml_mul_mat(ctx0, lw->a, cur);
+    }
+
+    ggml_tensor *& a_cur = lora_a_cat_mm[{lw->a_cat, cur}];
+    if (a_cur == nullptr) {
+        a_cur = ggml_mul_mat(ctx0, lw->a_cat, cur);
+    }
+
+    const int64_t rank     = lw->a->ne[1];
+    const int64_t n_tokens = a_cur->ne[1];
+
+    return ggml_view_2d(ctx0, a_cur, rank, n_tokens, a_cur->nb[1], lw->a_cat_row*a_cur->nb[0]);
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur) const {
@@ -1941,7 +1961,7 @@ ggml_tensor * llm_graph_context::build_lora_mm(
 
         ggml_tensor * ab_cur = ggml_mul_mat(
                 ctx0, lw->b,
-                ggml_mul_mat(ctx0, lw->a, cur)
+                build_lora_a_mm(lw, cur)
                 );
 
         ab_cur = llm_lora_scale(ctx0, ab_cur, scale);
