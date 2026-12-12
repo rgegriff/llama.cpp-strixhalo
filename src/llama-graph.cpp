@@ -1942,7 +1942,28 @@ ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * cur) const {
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
-    ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
+    ggml_tensor * w_s = get_weight_scale(w);
+    ggml_tensor * x_s = get_input_scale(w);
+
+    // a single adapter at scale 1 with a merged copy of the weight: multiply with the copy, no delta
+    if (!loras->empty() && cur_mm == cur && w_s == nullptr && x_s == nullptr) {
+        const llama_adapter_lora_weight * merged = nullptr;
+        int n_active = 0;
+        for (const auto & lora : *loras) {
+            const llama_adapter_lora_weight * lw = lora.first->get_weight(w);
+            if (lw != nullptr) {
+                n_active++;
+                merged = lw->merged && lora.second == 1.0f ? lw : nullptr;
+            }
+        }
+        if (n_active == 1 && merged != nullptr) {
+            ggml_tensor * res = ggml_mul_mat(ctx0, merged->merged, cur);
+            prec_policy.apply(res, w);
+            return res;
+        }
+    }
+
+    ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, w_s, x_s);
 
     if (w->type == GGML_TYPE_NVFP4) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);

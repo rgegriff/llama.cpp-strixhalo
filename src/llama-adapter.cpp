@@ -7,10 +7,13 @@
 #include <algorithm>
 #include <map>
 #include <cassert>
+#include <functional>
+#include <cmath>
 #include <cerrno>
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 
 // vec
 
@@ -473,6 +476,48 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
         }
     }
 
+    // copies of the base weights with the delta added, in a float type
+    // LLAMA_LORA_MERGE: 0 = off (default), or the type of the copies: f32, f16 or q8_0
+    // The delta of an adapter is mostly below the step of a quantized weight, which is on the grid already, so that
+    // rounding the sum to nearest gives the base weight back. q8_0 (for Q8_0 weights only) therefore keeps the scale
+    // of each block and rounds stochastically, with a fixed seed: the copy equals the sum in expectation, at the cost
+    // of rounding noise on the elements that the delta moves. f32 and f16 hold the sum itself.
+    // only matrices without a Hadamard fold; the graph checks the rest (build_lora_mm)
+    {
+        const char * env = getenv("LLAMA_LORA_MERGE");
+        const std::string mode = env ? env : "0";
+        ggml_type type_merge = GGML_TYPE_COUNT;
+        if      (mode == "f32")  { type_merge = GGML_TYPE_F32;  }
+        else if (mode == "f16")  { type_merge = GGML_TYPE_F16;  }
+        else if (mode == "q8_0") { type_merge = GGML_TYPE_Q8_0; }
+        else if (mode != "0" && !mode.empty()) {
+            throw std::runtime_error("LLAMA_LORA_MERGE: unknown type '" + mode + "' (f32, f16, q8_0)");
+        }
+        // the types that to_f32 below reads
+        auto type_ok = [](ggml_type type) {
+            return type == GGML_TYPE_F32 || (ggml_get_type_traits(type)->to_float != nullptr && !ggml_needs_scale(type));
+        };
+        if (type_merge != GGML_TYPE_COUNT) {
+            for (auto & it : adapter.ab_map) {
+                const std::string & name = it.first;
+                llama_adapter_lora_weight & w = it.second;
+                const ggml_tensor * model_tensor = model.get_tensor(name.c_str());
+                auto * buft = ggml_backend_buffer_get_type(model_tensor->buffer);
+                bool skip = str_endswith(name, "token_embd.weight") || model.hdmd.weight_blocks.count(name) ||
+                    ggml_n_dims(model_tensor) > 2 || ggml_n_dims(w.a) > 2 || ggml_n_dims(w.b) > 2 ||
+                    !type_ok(model_tensor->type) || !type_ok(w.a->type) || !type_ok(w.b->type);
+                for (auto & ex : buft_extra) {
+                    skip = skip || ex == buft;
+                }
+                if (skip || (type_merge == GGML_TYPE_Q8_0 && model_tensor->type != GGML_TYPE_Q8_0)) {
+                    continue;
+                }
+                w.merged = ggml_new_tensor_2d(ctx_for_buft(buft), type_merge, model_tensor->ne[0], model_tensor->ne[1]);
+                ggml_format_name(w.merged, "%s.lora_merged", name.c_str());
+            }
+        }
+    }
+
     // allocate tensors / buffers and zero
     {
         adapter.ctxs.reserve(ctx_map.size());
@@ -512,6 +557,112 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
                 ggml_backend_tensor_set(dev.a_cat, read_buf.data(), dev.a_cat_row*ggml_row_size(dev.a->type, dev.a->ne[0]), ggml_nbytes(dev.a));
             }
             set_tensor(orig.b, dev.b);
+        }
+    }
+
+    // merged weights: W + scale*B*A in FP32, stored in the merged type
+    {
+        size_t n_merged = 0;
+        size_t n_bytes  = 0;
+        std::vector<uint8_t> raw;
+        std::vector<float> wf, af, bf;
+        auto to_f32 = [&](const ggml_tensor * t, std::vector<float> & out) {
+            raw.resize(ggml_nbytes(t));
+            ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+            out.resize(ggml_nelements(t));
+            if (t->type == GGML_TYPE_F32) {
+                memcpy(out.data(), raw.data(), raw.size());
+            } else {
+                ggml_get_type_traits(t->type)->to_float(raw.data(), out.data(), (int64_t) out.size());
+            }
+        };
+        const unsigned n_threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+        for (auto & it : adapter.ab_map) {
+            llama_adapter_lora_weight & w = it.second;
+            if (w.merged == nullptr) {
+                continue;
+            }
+            const ggml_tensor * model_tensor = model.get_tensor(it.first.c_str());
+            to_f32(model_tensor, wf);
+            to_f32(w.a, af);
+            to_f32(w.b, bf);
+
+            const int64_t n_in  = model_tensor->ne[0];
+            const int64_t n_out = model_tensor->ne[1];
+            const int64_t rank  = w.b->ne[0];
+            const float   scale = w.get_scale(adapter.alpha, 1.0f);
+
+            std::vector<std::thread> workers;
+            for (unsigned t = 0; t < n_threads; ++t) {
+                workers.emplace_back([&, t]() {
+                    for (int64_t o = t; o < n_out; o += n_threads) {
+                        float * wo = wf.data() + o*n_in;
+                        for (int64_t r = 0; r < rank; ++r) {
+                            const float   s  = scale*bf[o*rank + r];
+                            const float * ar = af.data() + r*n_in;
+                            for (int64_t i = 0; i < n_in; ++i) {
+                                wo[i] += s*ar[i];
+                            }
+                        }
+                    }
+                });
+            }
+            for (auto & worker : workers) {
+                worker.join();
+            }
+
+            if (w.merged->type == GGML_TYPE_F32) {
+                ggml_backend_tensor_set(w.merged, wf.data(), 0, ggml_nbytes(w.merged));
+            } else if (w.merged->type == GGML_TYPE_Q8_0) {
+                // blocks of 32 values: an f16 scale d and 32 int8, value = d*q
+                const size_t  block_size = sizeof(ggml_fp16_t) + 32;
+                const int64_t n_blocks   = n_in*n_out/32;
+                raw.resize(ggml_nbytes(model_tensor));
+                ggml_backend_tensor_get(model_tensor, raw.data(), 0, raw.size());
+                GGML_ASSERT(raw.size() == (size_t) n_blocks*block_size);
+                uint64_t seed = std::hash<std::string>{}(it.first);
+                for (int64_t k = 0; k < n_blocks; ++k) {
+                    uint8_t * block = raw.data() + k*block_size;
+                    int8_t  * qs    = (int8_t *) block + sizeof(ggml_fp16_t);
+                    const float * t = wf.data() + k*32;
+                    ggml_fp16_t d16;
+                    memcpy(&d16, block, sizeof(d16));
+                    float d = ggml_fp16_to_fp32(d16);
+                    float amax = 0.0f;
+                    for (int j = 0; j < 32; ++j) {
+                        amax = std::max(amax, fabsf(t[j]));
+                    }
+                    if (d == 0.0f || amax > 127.0f*fabsf(d)) {
+                        // the sum leaves the range of the block: a new scale
+                        d16 = ggml_fp32_to_fp16(amax/127.0f);
+                        d   = ggml_fp16_to_fp32(d16);
+                        memcpy(block, &d16, sizeof(d16));
+                    }
+                    for (int j = 0; j < 32; ++j) {
+                        const float q  = d != 0.0f ? t[j]/d : 0.0f;
+                        const float fl = floorf(q);
+                        // splitmix64
+                        uint64_t z = (seed += 0x9e3779b97f4a7c15ull);
+                        z = (z ^ (z >> 30))*0xbf58476d1ce4e5b9ull;
+                        z = (z ^ (z >> 27))*0x94d049bb133111ebull;
+                        z =  z ^ (z >> 31);
+                        const float u = (float) (z >> 40)/(float) (1 << 24);
+                        const float r = fl + (u < q - fl ? 1.0f : 0.0f);
+                        qs[j] = (int8_t) std::max(-127.0f, std::min(127.0f, r));
+                    }
+                }
+                ggml_backend_tensor_set(w.merged, raw.data(), 0, raw.size());
+            } else {
+                raw.resize(ggml_nbytes(w.merged));
+                const size_t size = ggml_quantize_chunk(w.merged->type, wf.data(), raw.data(), 0, n_out, n_in, nullptr);
+                GGML_ASSERT(size == raw.size());
+                ggml_backend_tensor_set(w.merged, raw.data(), 0, raw.size());
+            }
+            n_merged++;
+            n_bytes += ggml_nbytes(w.merged);
+        }
+        if (n_merged > 0) {
+            LLAMA_LOG_INFO("%s: merged %zu weights with their delta (%.2f MiB)\n", __func__, n_merged, n_bytes/1024.0/1024.0);
         }
     }
 
