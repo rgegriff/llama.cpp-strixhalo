@@ -5073,6 +5073,63 @@ struct test_rel_bias : public test_case {
     }
 };
 
+// a matrix multiplication with a LoRA delta as build_lora_mm builds it: w*x + scale*b*(a*x), no SCALE node for scale 1
+// n_cat > 1: a holds the rows of n_cat weights, the delta reads the second weight's rows through a view (a CONT in a batch),
+// as with the stacked lora_a of LLAMA_LORA_CAT_A
+struct test_lora_delta : public test_case {
+    const ggml_type type; // of a and b
+    const int64_t   n_in, n_out, rank, n_tokens;
+    const float     scale;
+    const int       n_cat;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "LORA_DELTA";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    // as MUL_MAT: the F16 matrix multiplications of some backends accumulate in half precision
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR7(type, n_in, n_out, rank, n_tokens, scale, n_cat);
+    }
+
+    test_lora_delta(ggml_type type = GGML_TYPE_F16, int64_t n_in = 1024, int64_t n_out = 1024, int64_t rank = 32, int64_t n_tokens = 1,
+            float scale = 1.0f, int n_cat = 1)
+        : type(type), n_in(n_in), n_out(n_out), rank(rank), n_tokens(n_tokens), scale(scale), n_cat(n_cat) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_in, n_out);
+        ggml_set_name(w, "w");
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type, n_in, rank*n_cat);
+        ggml_set_name(a, "a");
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, type, rank, n_out);
+        ggml_set_name(b, "b");
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_in, n_tokens);
+        ggml_set_name(x, "x");
+
+        ggml_tensor * res = ggml_mul_mat(ctx, w, x);
+        ggml_tensor * ax  = ggml_mul_mat(ctx, a, x);
+        if (n_cat > 1) {
+            ax = ggml_view_2d(ctx, ax, rank, n_tokens, ax->nb[1], rank*ax->nb[0]);
+            if (n_tokens > 1) {
+                ax = ggml_cont(ctx, ax);
+            }
+        }
+        ggml_tensor * delta = ggml_mul_mat(ctx, b, ax);
+        if (scale != 1.0f) {
+            delta = ggml_scale(ctx, delta, scale);
+        }
+        ggml_tensor * out = ggml_add(ctx, res, delta);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // the causal short conv of Inkling 2 as convolve() builds it: CONCAT(past, cur^T), the state store (a CPY of the last
 // columns, or SET_ROWS of the windows of n_slots rollback slots), SSM_CONV, the optional input-dependent taps of H heads,
 // the residual ADD and SCALE, and an optional residual add after it. with in_place, past is read from the state cell it
@@ -13088,6 +13145,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     for (int64_t n_tokens : { 1, 3, 32 }) {
         test_cases.emplace_back(new test_rel_bias(16, 1024, 1, 24, n_tokens));
+    }
+    for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_F32 }) {
+        for (int64_t n_tokens : { 1, 4, 8, 33 }) {
+            test_cases.emplace_back(new test_lora_delta(type, 1024, 1024, 32, n_tokens));
+            test_cases.emplace_back(new test_lora_delta(type, 1024, 1024, 32, n_tokens, 0.5f));
+            test_cases.emplace_back(new test_lora_delta(type, 1024, 1024, 32, n_tokens, 1.0f, 4));
+        }
+        test_cases.emplace_back(new test_lora_delta(type, 1024, 24, 32, 1));           // fewer rows than the rank (Inkling 2 sink projection)
+        test_cases.emplace_back(new test_lora_delta(type, 1000, 1537, 7, 3, 2.0f));    // odd sizes, more rows than a block
+        test_cases.emplace_back(new test_lora_delta(type, 384, 96, 64, 2));
+        test_cases.emplace_back(new test_lora_delta(type, 384, 96, 100, 2));
     }
     test_cases.emplace_back(new test_rel_bias(16, 33, 0, 3, 2));
     test_cases.emplace_back(new test_rel_bias(4, 7, 4, 63, 8201));     // several column tiles per block and a partial last tile
