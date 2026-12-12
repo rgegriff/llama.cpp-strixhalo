@@ -317,6 +317,17 @@ bool lora_should_clear_cache(
         return false;
     }
 
+    // LLAMA_SERVER_LORA_KEEP_CACHE=1: a state made with another lora config is reused as it is (the slot's tokens, the
+    // context checkpoints and the prompt cache), as for an alora but for any adapter and in both directions.
+    // The reused part of the context is then not what the new config would have computed.
+    static const bool keep_cache = [] {
+        const char * env = getenv("LLAMA_SERVER_LORA_KEEP_CACHE");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    if (keep_cache) {
+        return false;
+    }
+
     return (
         !(lora_get_enabled_ids(current).empty() || lora_all_alora(current)) ||
         !lora_all_alora(next));
