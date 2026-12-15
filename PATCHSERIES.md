@@ -1,6 +1,6 @@
 # Patch series of this fork
 
-Base: upstream `0da2b846c`. The fork is 64 commits in 20 series (0-19) plus one docs commit per rebase, ordered so that the generic, low-risk changes come
+Base: upstream `0da2b846c`. The fork is 71 commits in 21 series (0-20) plus one docs commit per rebase, ordered so that the generic, low-risk changes come
 first and each feature series can be dropped or replaced on its own when upstream absorbs it. Titles follow
 upstream's `<module> : <title>` / `CUDA: ...` / `HIP: ...` style. FORK.md has the full table of runtime switches.
 
@@ -38,6 +38,7 @@ How to use this when upstream moves:
 | 17 | kernel-research: Inkling 2 DSpark notes, docs | 2 | 13 (same directory); the docs commit touches FORK.md and this file |
 | 18 | LoRA adapters: cheaper deltas, merged copies, server switches | 8 | - (added on top on 2026-12-12; the docs commit touches FORK.md and this file) |
 | 19 | dense Q8_0 prompt matmuls on the fp16 WMMA (RDNA 3.5) | 4 | - (added on top on 2026-12-14; the docs commit touches FORK.md and this file; `fusion.cu` gains one matcher in front of the others) |
+| 20 | MiniCPM5-15B-A2.5B: router and expert-sum fusions, GQA attention, expert matmuls on the fp16 WMMA | 7 | 19 (the expert kernel is in `mmq-f16-wmma.cu` and uses its staging); added on top on 2026-12-15, after the rebase docs commit; its docs commit touches FORK.md and this file |
 
 ## 0. Upstream backport
 
@@ -469,6 +470,57 @@ format, as Blackwell's FP4 path has), other weight types, numbers on RDNA 3.0/4 
 test rather than a switch, and the epilogues expressed through the existing `ggml_cuda_mm_fusion_args` instead of a
 second matcher. It overlaps `GGML_CUDA_INKLING_Q8_DENSE` (series 7), which it beats on every shape measured from 48
 columns; one of the two should go.
+
+## 20. MiniCPM5-15B-A2.5B
+
+Added on top on 2026-12-15 (after the docs commit of the rebase onto 0da2b846c).
+
+- `tests : test-backend-ops: MiniCPM5-15B-A2.5B shapes, a causal mask for the attention cases`
+- `CUDA: topk-moe: 160 experts (GGML_CUDA_TOPK_MOE_160, default off)`
+- `CUDA: MoE weighted reduction: up to 32 used experts (GGML_CUDA_MOE_REDUCE_WIDE, default off)`
+- `HIP: fattn: attention over several queries for 4, 8 or 16 query heads per K/V head on the fp16 WMMA (GGML_CUDA_FATTN_GQA_WMMA, default off)`
+- `HIP: mmq: Q8_0 MUL_MAT_ID through the fp16 WMMA on RDNA3.5 (GGML_CUDA_Q8_F16_WMMA_ID, default off)`
+- `server : no new drafts while several slots generate (LLAMA_SERVER_SPEC_MAX_SLOTS, default off)`
+- `docs : MiniCPM5-15B-A2.5B: notes, FORK.md and PATCHSERIES.md for series 20`
+
+A MoE model with 160 experts of 512, 16 used per token, and 32 query heads over 2 K/V heads. Two of upstream's
+fusions stop just short of it: the fused router top-k has no instance for 160 experts and the fused weighted sum of
+the expert outputs ends at 15 experts (the 31-node limit of `ggml_can_fuse_subgraph`). Both are extended behind
+switches, because the fused kernels are not bit-identical to the separate ops and on this model any last-bit change
+of a router weight moves the logits by the ubatch-size floor. The attention kernel (`fattn-gqa-wmma.cu`) is new: the
+generic WMMA kernel serves 8 queries x 8 heads per pass over the keys, this one 256 query rows, with the tile loop
+of the Inkling 2 prefill kernel and a mask flag per (16 queries, 64 keys). The expert kernel is series 19's dense
+kernel with the columns read through the list sorted by expert. The server switch stops drafting while more than N
+slots generate.
+
+MiniCPM5-15B-A2.5B Q8_0 on gfx1151, llama-bench, medians of 5 repetitions over three interleaved rounds (the base
+build measured twice per round): pp512 1380-1590 -> 1754-1866 t/s, pp2048 1260-1348 -> 1806-1834, tg128 59.1-62.3 ->
+64.2-64.8; with `-ub 2048` pp2048 1370-1533 -> 2277-2296. At 16384 tokens of depth (two rounds): pp512 529-542 ->
+1119-1129, pp2048 504-515 -> 1081-1082, tg128 53.3-53.6 -> 55.2-55.3. Of the pp2048 gain the fusions give 6%, the
+attention kernel 11%, series 19's dense switch 6% and the expert kernel 8% (18% with 2048-token ubatches). Q4_K_M
+with the fusions and the attention kernel: pp2048 1399-1495 -> 1774-1805, tg128 83.5-87.8 -> 92.6-92.8, pp512 at depth
+16384 556-564 -> 1051-1098. The new build with every switch unset runs at the base build's speed (pp2048 1271-1351,
+tg128 59.1-62.4 in the same rounds). llama-server: decode 56.8-57.9 -> 59.6-60.1 t/s, classification-shaped requests
+(317 prompt tokens) 1161-1167 -> 1340-1426 t/s. With a DSpark draft and 8 slots generating, the aggregate decode is
+104 t/s, 146 with `LLAMA_SERVER_SPEC_MAX_SLOTS=1`, 147 without a draft.
+
+Logits against the base build (mean KLD; the floor is a 256-token ubatch against the 512-token one on the base build):
+Q8_0 wikitext 100 x 512 and code 8 x 4096: floor 0.0040 / 0.0042, the two fusions 0.0040 / 0.0036, with the attention
+kernel 0.0047 / 0.0052, every switch 0.0051 / 0.0052 (same top token 96.6% / 97.4% against 96.8% at the floor).
+Q4_K_M: floor 0.0053 / 0.0056, fusions and attention 0.0046 / 0.0059. With every switch unset the logits of the base
+build are reproduced (mean KLD 0, the resolution of the logit file), also for Inkling 2 Mini IQ4_NL with its server's
+switches and Nanbeige4.3-3B Q8_0 with `GGML_CUDA_Q8_F16_WMMA=1`.
+
+Tests: `test-backend-ops -o TOPK_MOE` (697), `-o MOE_REDUCE` (14), `-o MUL_MAT_ID` (1603), `-o FLASH_ATTN_EXT` (4796, also
+with `FA_CAUSAL_MASK=1` and a forced split count), `-o MUL_MAT` (2960) and `-o FFN_BLOCK` (7), each with its switch on
+and off. Notes with the profile, the floors and what did not pay: `kernel-research/minicpm5/NOTES.md`.
+
+Upstreamability gaps: the 160-expert instance and the `_ext` call in the reduction matcher are two-line changes for
+upstream as they are (without the switches; upstream accepts the fused kernels' arithmetic for every other expert
+count). The attention kernel is RDNA 3 only and overlaps upstream's WMMA kernel: upstream would want the wider query
+tile as a configuration of `fattn-mma-f16.cuh` (more query columns per K/V pass for high GQA ratios), quantized
+caches, sinks and the other head sizes. The expert kernel shares the gaps of series 19. The server switch is a
+policy that upstream would rather derive from measured acceptance than from a slot count.
 
 ## Rebase onto 0da2b846c (2026-12-14)
 
