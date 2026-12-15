@@ -1,0 +1,13 @@
+#pragma once
+
+// Dense Q8_0 MUL_MAT for prompt batches on RDNA3.5 through the fp16 WMMA (GGML_CUDA_Q8_F16_WMMA, default off):
+//   dst[n][m] = sum_k src0[m][k] * src1[n][k], 2-D operands, rows % 128 == 0, K % 32 == 0, f32 src1 with enough columns.
+// The activations are rounded to fp16 once per call (MMQ quantizes them to 8 bits per 32-block); the weights are
+// staged as fp16 with the scale of their q8_0 block applied (int8 x fp16 scale, rounded to fp16), so the WMMAs
+// accumulate in f32 over the whole K with nothing between them. Not bit-identical to MMQ.
+// GGML_CUDA_Q8_F16_WMMA=<n>: taken from n src1 columns (1 means the default minimum).
+
+#include "common-context.cuh"
+
+// returns false when the call is not taken
+bool ggml_cuda_mul_mat_q8_f16_wmma(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
