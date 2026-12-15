@@ -443,8 +443,9 @@ struct test_flash_attn_ext : public test_case {
                 init_tensor_uniform(t, -10.0f, 10.0f);
             } else if (strcmp(t->name, "m") == 0) {
                 const char * mode = getenv("FA_PERF_INDEXED_BIAS");
-                if (mode && atoi(mode) >= 2 && mask_heads == 1) {
-                    // causal mask of queries at the end of the KV (model-like prefill)
+                if (((mode && atoi(mode) >= 2) || getenv("FA_CAUSAL_MASK")) && mask_heads == 1 && n_kv_max == 0) {
+                    // causal mask of queries at the end of the KV (model-like prefill); FA_CAUSAL_MASK=1: without the bias
+                    // (not for the cases that promise at most n_kv_max visible keys per query)
                     std::vector<ggml_fp16_t> data(ggml_nelements(t));
                     const int64_t n_kv = t->ne[0];
                     for (int64_t r = 0; r < ggml_nrows(t); ++r) {
@@ -2046,6 +2047,21 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     // folded tiles without a mask, with ALiBi, with sinks
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 4096, 4, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 4096, 4, true, false, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    // prompt batches with 4, 8 and 16 query heads per K/V head (MiniCPM5-15B-A2.5B: 32 heads over 2), in the layout of
+    // the tensors and in the cache layout, queries in whole and partial 256 / ratio tiles
+    for (int64_t gqa : {4, 8, 16}) {
+        for (int64_t nb : {16, 61, 64, 96, 317, 512}) {
+            for (int64_t kv : {256, 1024, 4608}) {
+                if (nb == 512 && kv == 256) {
+                    continue;
+                }
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {gqa, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {gqa, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+            }
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 16896, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 3, {16, 1}, 1024, 80, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {3, 1}, 4096, 5, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     // many KV heads: split_k is 0 or 1 on small GPUs, so folded rows take the direct store
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 80, {4, 1}, 512, 8, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
@@ -2492,4 +2508,12 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_top_k_rows(type, n_kv, 4, n_kv/4, 512, 3, true, 512, 1, 2024, true, 8));
         }
     }
+    // MiniCPM5-15B-A2.5B: 32 heads over 2 K/V heads, at decode and prompt batches
+    for (int kv : { 512, 2048, 16896 }) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
+    for (int nb : { 8, 16, 32, 64, 128, 317 }) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 16384, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 16384, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
 }

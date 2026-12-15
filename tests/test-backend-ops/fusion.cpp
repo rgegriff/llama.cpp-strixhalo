@@ -5023,6 +5023,9 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
 
     test_cases.emplace_back(new test_topk_moe({384, 1, 1, 1}, 6, true, true, GATING_FUNC_SQRT_SOFTPLUS, 1.5f, 1, true)); // DeepSeek-V4.1
     test_cases.emplace_back(new test_topk_moe({128, 1, 1, 1}, 8, true, true, GATING_FUNC_SIGMOID, 8.0f, 1, true)); // Inkling 2 Mini
+    for (int64_t n_tok : {1, 7, 512}) {
+        test_cases.emplace_back(new test_topk_moe({160, n_tok, 1, 1}, 16, true, true, GATING_FUNC_SIGMOID, 3.66f)); // MiniCPM5-15B-A2.5B
+    }
 
     // Cover the supported boundaries, common k = 8 shapes, interleaved views and adds, and k = 16 fallback.
     test_cases.emplace_back(new test_moe_reduce(63,  2, 17));
@@ -5032,6 +5035,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
+    for (int64_t n_tok : {1, 7, 512}) {
+        test_cases.emplace_back(new test_moe_reduce(2048, 16, n_tok)); // MiniCPM5-15B-A2.5B
+    }
+    test_cases.emplace_back(new test_moe_reduce(64, 32, 5));
+    test_cases.emplace_back(new test_moe_reduce(64, 33, 5));
     // BF16 experts (a BF16 MUL_MAT_ID result), with and without the expert scale
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, false, false, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, true,  false, GGML_TYPE_BF16));
@@ -5176,5 +5184,10 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     for (int n : { 128, 256 }) {
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 2, 1e-12f, true));
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
+    }
+    // MiniCPM5-15B-A2.5B: MoE router top-k and the weighted sum of 16 expert outputs, at decode and a prompt batch
+    for (int n : { 1, 512 }) {
+        test_cases.emplace_back(new test_topk_moe({160, n, 1, 1}, 16, true, true, GATING_FUNC_SIGMOID, 3.66f));
+        test_cases.emplace_back(new test_moe_reduce(2048, 16, n));
     }
 }

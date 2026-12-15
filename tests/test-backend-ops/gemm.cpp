@@ -1649,6 +1649,18 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     }
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32,  16, 4, true,  256,  64, 384));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32,  16, 4, false, 256,  64, 384));
+
+    // MiniCPM5-15B-A2.5B Q8_0: 160 experts, 16 used, expert FFN 512 (gate/up read the token once, down reads every slot)
+    for (int64_t n : {1, 7, 32, 64, 100, 512}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 160, 16, true,   512, n, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 160, 16, false, 2048, n,  512));
+    }
+    // few experts with many columns each (several column tiles per expert), 128-row tiles, strided experts, skipped slots
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4, 4, true,  256, 512, 256));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 5, 2, false, 128, 300, 320));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 5, 2, true,  384, 129, 288));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8, 4, false, 256, 128, 256, 384, true, true));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8, 4, true,  256, 128, 256, 0, false, true));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8, true,  256, 512, 128));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8, false, 256, 512, 128));
     // Qwen4-35B-A3B Q8_0 experts (256, 8 used): gate/up 512 x 2048 with broadcast activations, down 2048 x 512,
@@ -2153,6 +2165,18 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     }
     for (int n : { 331, 512, 2048 }) {
         for (auto mk : std::vector<std::pair<int, int>>{ {6144, 3072}, {1024, 3072}, {3072, 6144}, {10752, 3072}, {3072, 10752} }) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
+        }
+    }
+    // MiniCPM5-15B-A2.5B Q8_0 (hidden 2048, 160 experts of 512, 16 used, 32 heads over 2 K/V heads): experts, MoE router,
+    // attn_q/gate, attn_output, attn_k/v, shared expert, at decode and prompt batches
+    for (int n : { 64, 128, 256, 320, 512, 1024, 2048 }) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 160, 16, true,   512, n, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 160, 16, false, 2048, n,  512));
+    }
+    for (int n : { 1, 512, 2048 }) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 160, n, 2048, {1, 1}, {1, 1}));
+        for (auto mk : std::vector<std::pair<int, int>>{ {4096, 2048}, {2048, 4096}, {256, 2048}, {512, 2048}, {2048, 512} }) {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
         }
     }
