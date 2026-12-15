@@ -65,6 +65,9 @@ All are environment variables read once per process. Unset means the default.
 | `GGML_CUDA_SSM_CONV_STATE_LONG` | on | upstream's fused conv state of a recurrent layer (CONCAT of the state and the transposed input, state store, SSM_CONV, SILU) also takes prompt batches: above 32 tokens a second kernel splits the tokens into chunks of 32, reads the input in place and stores the state from the first chunk. Without it a prompt batch builds the concat through the strided-source kernel (812 us per layer at 512 tokens x 8192 channels, against 160 us for the whole chain). Same sums in the same order, bit-identical | `=0` |
 | `GGML_CUDA_CONV_2D_DW_BF16` | on | the depthwise conv takes bf16 kernels, so the PLE conv of qwen4exp runs as one direct conv instead of im2col + mul_mat (6 ms less per 512-token prompt batch). Not bit-identical to that form (summation order) | `=0` |
 | `GGML_CUDA_BF16_WMMA` | off | RDNA 3.5, prompt batches (64..4096 tokens): matmuls with 64..272 rows of at least 1024 values run on the bf16 WMMA instruction with all rows in one workgroup and a split K (`mmf-bf16-wmma.cu`). `1`: bf16 weights (BLAS widens them to f32 on every call); `2`: also q8_0 weights in that row range (MMQ runs row counts that are not a multiple of 128 on its fallback tiles). The activations are rounded to bf16 instead of being kept in f32 (bf16 weights) or quantized to 8 bits (q8_0 weights). Qwen4 hyper-connection down projections (260 rows of 8192) at 512 tokens: bf16 482 -> 300 us, q8_0 636 -> 200 us in the model | leave unset |
+| `GGML_CUDA_Q8_F16_WMMA` | off | RDNA 3.5, prompt batches: dense Q8_0 `MUL_MAT` (2-D, rows % 128, K % 32, f32 activations, at least 48 columns; `=<n>` sets that minimum) on the f32-accumulating fp16 WMMA (`mmq-f16-wmma.cu`). The activations are rounded to fp16 once per call (each column scaled by a power of two), the weights are staged as fp16 with their block scale, 256 rows x up to 128 columns per workgroup. ffn_gate 10752 x 3072 at 512 columns: 2.63 -> 1.77 ms; Nanbeige4.3-3B Q8_0 pp512 838 -> 1150-1170 t/s. Not bit-identical to MMQ and closer to f32-activation arithmetic (mean KLD against it 0.0008 where MMQ has 0.0037). | leave unset; `1` for a Q8_0 dense model whose prompt speed matters |
+| `GGML_CUDA_Q8_F16_WMMA_FUSE` | on (only with the switch above) | The residual `ADD` after a matmul and the SwiGLU after the gate/up matmuls are written by the matmul kernel as it stores its sums; same logits. `0` runs them as separate ops. | leave unset |
+| `GGML_CUDA_Q8_F16_WMMA_REF` | off | Measurement only: the matmuls that `GGML_CUDA_Q8_F16_WMMA` would take run in a naive kernel with f32 activations and f32 sums (far slower: minutes for a few thousand tokens), the reference for KLD comparisons of activation precision. | leave unset |
 | `--spec-type suffix`, `LLAMA_SPEC_SUFFIX` | off | session-wide suffix drafter after SuffixDecoding (arXiv 2411.04975), see below. `LLAMA_SPEC_SUFFIX=key=value,...` overrides its parameters and does nothing without the spec type | leave `suffix` out of `--spec-type` |
 | `LLAMA_SERVER_CKPT_KEEP_RESTORED` | off | llama-server, models with a recurrent state: a prompt that starts from a restored context checkpoint takes its first checkpoint at the place it was restored from, i.e. it copies the state it just loaded back out of the device. `1` keeps the restored checkpoint (moved to the end of the list, protected from eviction like one made by the current task) when its token count and positions match and nothing was decoded in between; `2` saves it anyway, compares the bytes with the restored one and logs the result (debug). One state copy less per request; same outputs | leave unset |
 | `LLAMA_SERVER_CKPT_MERGE_NEAR` | off | llama-server: `N` > 0 drops the prompt break (and its checkpoint) at the start of the last user message when another checkpoint lies at most `N` tokens before it, so a short follow-up turn is two passes instead of three. An edit of the last message then restores that earlier checkpoint and re-reads up to `N` more tokens. It changes how the prompt is split into batches, and results are not bit-identical across batch splits (with or without this switch a cached prompt and the same prompt read from scratch can differ at near-tied tokens) | leave unset |
@@ -126,6 +129,14 @@ Switches that are off by default and help this model: `GGML_CUDA_INKLING_Q8_DENS
 attn_qkv_gate 1827 -> 1083 us) and `GGML_CUDA_BF16_WMMA=2`. Neither is bit-identical; on this model any change of
 arithmetic moves the mean KLD to the same ~0.008 (a 256-token ubatch instead of 512: 0.0078).
 
+## Nanbeige4.3-3B prompt batches
+
+Looped dense 3B model (22 stored layers run twice, hidden 3072, ffn 10752), Q8_0. A prompt batch is 78% dense matmuls
+on MMQ. With `GGML_CUDA_Q8_F16_WMMA=1`: llama-bench pp331 670-725 -> 1000, pp512 838 -> 1150-1170, pp2048 765 -> 1003 t/s,
+tg128 unchanged (28.4); classification-shaped requests through llama-server (~331 prompt tokens, one output token)
+660 -> 920-935 t/s with one slot, 890-940 with 4 to 16 slots. Profile, floors, ablations, the KLD reference and what
+did not pay: `kernel-research/nanbeige-prefill/NOTES.md`.
+
 ## Suffix drafter
 
 `--spec-type suffix` adds a drafter without a model (`common/suffix-draft.*`). It keeps one token log per server
@@ -161,6 +172,8 @@ compares speed, acceptance and outputs between two runs).
 
 ## Tests
 
+`-o MUL_MAT` (with `GGML_CUDA_Q8_F16_WMMA=1`) has the Nanbeige4.3-3B q8_0 shapes at 32..2048 columns and `-o FFN_BLOCK` the
+gate/up/SwiGLU/down/add chain that the same switch fuses.
 `-o SSM_CONV_STATE` has the prompt-batch cases of the fused conv state, `-o MUL_MAT` (with `GGML_CUDA_BF16_WMMA=2`) the
 Qwen4 hyper-connection shapes, `-o CONV_2D_DW` the PLE conv with a bf16 kernel.
 `test-backend-ops -o FLASH_ATTN_EXT`, `-o MUL_MAT_ID` and `-o MUL_MAT_VEC_SHARED` compare each added path against the
