@@ -633,6 +633,11 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
     if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16)) {
+        // prompt batches over Q8_0 experts on the fp16 WMMA (RDNA3.5, GGML_CUDA_Q8_F16_WMMA_ID, default off)
+        if (!scale_fold && ggml_cuda_mul_mat_id_q8_f16_wmma(ctx, src0, src1, ids, dst)) {
+            return false;
+        }
+
         // up to 24 tokens few-row MMQ is faster than MMQ, on DGX Spark also faster than MMVQ
         const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, dst, cc);
 

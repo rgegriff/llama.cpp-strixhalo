@@ -18,3 +18,10 @@ bool ggml_cuda_mul_mat_q8_f16_wmma(ggml_backend_cuda_context & ctx, const ggml_t
 // aux has the layout of dst and may be dst. dry_run: only tell whether the call would be taken.
 bool ggml_cuda_mul_mat_q8_f16_wmma_fused(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
         const ggml_tensor * mm, ggml_tensor * dst, const ggml_tensor * aux, int epi, bool dry_run);
+
+// MUL_MAT_ID with Q8_0 experts for prompt batches through the same kernel (GGML_CUDA_Q8_F16_WMMA_ID, default off):
+// the (token, slot) columns are sorted by expert and every expert runs its columns in tiles of up to 128.
+// Taken when K is at least the row count and the experts get 40 columns each on average; GGML_CUDA_Q8_F16_WMMA_ID=<n>
+// sets that average (1 means the default). Returns false when the call is not taken.
+bool ggml_cuda_mul_mat_id_q8_f16_wmma(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * ids, ggml_tensor * dst);
