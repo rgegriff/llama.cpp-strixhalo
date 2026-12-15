@@ -1,6 +1,6 @@
 # Patch series of this fork
 
-Base: upstream `42db93ea2`. The fork is 64 commits in 20 series (0-19), ordered so that the generic, low-risk changes come
+Base: upstream `0da2b846c`. The fork is 64 commits in 20 series (0-19) plus one docs commit per rebase, ordered so that the generic, low-risk changes come
 first and each feature series can be dropped or replaced on its own when upstream absorbs it. Titles follow
 upstream's `<module> : <title>` / `CUDA: ...` / `HIP: ...` style. FORK.md has the full table of runtime switches.
 
@@ -21,10 +21,10 @@ How to use this when upstream moves:
 | 0 | upstream backport: `CUDA: pad` | 1 | - |
 | 1 | tests | 5 | - |
 | 2 | profiling tools | 4 | - |
-| 3 | RDNA 3.5 changes for any model | 4 | 2 (textual: the Q8_1 cache invalidation sits next to the op-stats hooks in `ggml-cuda.cu`) |
+| 3 | RDNA 3.5 changes for any model | 4 | 2 (textual: the Q8_1 cache invalidation sits next to the op-stats hooks in `ggml-cuda.cu`); upstream #34122 covers its main case, see below |
 | 4 | Inkling 2 fusions and glue kernels | 3 | - |
 | 5 | Inkling 2 decode and verify attention | 4 | - |
-| 6 | Inkling 2 prefill attention | 4 | 5 (shared `fattn-inkling.cuh` declarations and dispatch lines in `fattn.cu`); 3 (textual: the flags cache sits next to the Q8_1 cache in `common.cuh` / `ggml-cuda.cu`) |
+| 6 | Inkling 2 prefill attention | 4 | 5 (shared `fattn-inkling.cuh` declarations and dispatch lines in `fattn.cu`); 3 (textual: the flags cache sits next to the Q8_1 cache in `common-context.cuh` / `ggml-cuda.cu`) |
 | 7 | MoE and dense matmuls on RDNA 3.5 | 2 | - |
 | 8 | KV cache | 1 | - |
 | 9 | speculative decoding | 4 | 8 (textual: adjacent lines in `tests/CMakeLists.txt`) |
@@ -77,7 +77,8 @@ No tests (logging only).
 
 Upstreamability gaps: upstream leaves per-op profiling to external tools (rocprof, nsys); a per-op profiler in the dispatch loop of `ggml-cuda.cu` (a few hundred lines, a `std::map` and a mutex)
 would need a case that external tools cannot make. Kernel counting under capture is HIP-only. Most likely kept
-out of tree for good; the hooks in `ggml_cuda_graph_evaluate_and_capture` are where rebases conflict.
+out of tree for good; the hooks in `ggml_cuda_graph_evaluate_and_capture` are where rebases conflict. The routing
+statistics sit in `ggml_cuda_mul_mat_id`, which upstream moved to `mm.cu` (#34513).
 
 ## 3. RDNA 3.5 changes for any model
 
@@ -93,8 +94,11 @@ Upstreamability gaps: closest to upstreamable of all series. Upstream tunes cros
 (`get_mmvq_mmid_max_batch` per architecture, e.g. #34209 for RDNA2), so the Q8_0 crossover would become a table row
 and the J=16 choice a config entry, each with numbers on more than gfx1151 (RDNA3.0, RDNA4). The Q8_1 cache touches
 every backend context and the graph loop; upstream would ask for NVIDIA numbers, a review of the invalidation rules
-(stream, views, fused chains) and no switch. The mask-pointer line is a compiler workaround and needs the ISA evidence
-in the PR.
+(stream, views, fused chains) and no switch. Since #34122 upstream's fused `RMS_NORM` x weight writes the Q8_1 rows
+for the products that read it (a scratch tensor reserved in `graph_optimize`), which is the cache's main case done
+without a quantization kernel at all; the cache is now only asked when that lookup misses. What it still
+saves on top of that is the first thing to measure before keeping it. The mask-pointer
+line is a compiler workaround and needs the ISA evidence in the PR.
 
 ## 4. Inkling 2 fusions and glue kernels
 
@@ -148,7 +152,9 @@ first kernel.
 Upstreamability gaps: as series 5, plus: one file of about 950 lines with two kernels and three switches;
 upstream would take one kernel. The flags cache adds per-evaluation state to the backend context
 that captured graphs depend on, which needs a design review. Upstream's rocWMMA/MMA prefill path on RDNA is the
-thing to compare against at every rebase: when it catches up, this series goes.
+thing to compare against at every rebase: when it catches up, this series goes. 2026-12-14: upstream's tile kernel
+reads q8_0/q4_0 K/V in place (#31234), which halves the distance to `GGML_CUDA_FATTN_INKLING_SMALL_SHORT` of series 5
+(1.4-1.9x per call left); the prefill and one-query paths are not affected.
 
 ## 7. MoE and dense matmuls on RDNA 3.5
 
@@ -463,3 +469,61 @@ format, as Blackwell's FP4 path has), other weight types, numbers on RDNA 3.0/4 
 test rather than a switch, and the epilogues expressed through the existing `ggml_cuda_mm_fusion_args` instead of a
 second matcher. It overlaps `GGML_CUDA_INKLING_Q8_DENSE` (series 7), which it beats on every shape measured from 48
 columns; one of the two should go.
+
+## Rebase onto 0da2b846c (2026-12-14)
+
+All 20 series are carried; none is dropped and the order is unchanged. What moved under them:
+
+- matmul dispatch: `ggml_cuda_mul_mat` / `ggml_cuda_mul_mat_id` are in `mm.cu` (#34513). Series 2 (routing statistics),
+  4 (`ggml_cuda_inkling_f32_gemm`), 14 (`ggml_cuda_mul_mat_bf16_wmma`) and 19 (`ggml_cuda_mul_mat_q8_f16_wmma`) hook in
+  there; their early exits stay behind upstream's FWHT and padding checks and in front of the kernel selection.
+- Inkling 2 fusion matchers: `ggml_cuda_try_fuse_inkling2` is in `inkling2.cu`, with the `GGML_CUDA_INKLING2_FUSION`
+  check of series 4. Series 19's matcher is still called from `ggml_cuda_try_fuse` in `fusion.cu`.
+- backend context: `common-context.cuh` (#34725) holds the Q8_1 cache (series 3) and the flags cache (series 6). New
+  fork kernel files include `common-context.cuh` plus the split headers they use (`common-arch.cuh`, `common-math.cuh`,
+  `common-reduce.cuh`), not `common.cuh`.
+- result types: a matmul may write BF16 (#33024). Every fork matmul kernel checks for an F32 result before it takes
+  a call.
+- series 14: `moe_weighted_reduction` is upstream's template over the result type with the fork's grid; `dsv4_hc_pre`
+  is upstream's kernel with the in-kernel weights (#34207) and the fork's grid.
+
+Verification (logs are kept outside the repository):
+
+- Builds (HIP, gfx1151, the FORK.md configuration): the tip and the last commit of every code series (commits 1, 6, 10,
+  14, 17, 21, 25, 27, 28, 32, 33, 37, 45, 48, 50, 59, 63) build.
+- test-backend-ops -b ROCm0, default env: 23967/23967 (all ops). With the Inkling server's switches
+  (`GGML_CUDA_INKLING_F32_GEMM=2 GGML_CUDA_INKLING_Q8_DENSE=1 GGML_CUDA_FATTN_INKLING_SMALL_SHORT=1`): MUL_MAT
+  2960/2960, MUL_MAT_ID 1586/1586, FLASH_ATTN_EXT 4692/4692, REL_BIAS 9/9. Each switch of the FORK.md table on and off
+  on the ops it touches: MUL_MAT with `GGML_CUDA_Q8_F16_WMMA=1`, `GGML_CUDA_BF16_WMMA=1|2`, `GGML_CUDA_INKLING_Q8_DENSE=1`,
+  `GGML_CUDA_INKLING_F32_GEMM=2`, `GGML_CUDA_MMVQ_Q8_CACHE=0` (2960/2960 each); FFN_BLOCK 7/7 with the fp16 WMMA on, off
+  and with `_FUSE=0`; MUL_MAT_ID with `GGML_CUDA_MMID_Q8_MMQ_MIN=0` and `GGML_CUDA_INKLING_MOE=0` (1586/1586);
+  MUL_MAT_VEC_SHARED 12/12 with the cache on and off; GET_ROWS 251/251 with and without `GGML_CUDA_GET_ROWS_SHORT`;
+  SSM_CONV_STATE 20/20 with and without `_LONG`; CONV_2D_DW 19/19 (15/15 with `_BF16=0`, which leaves the bf16 cases
+  unsupported); LORA_DELTA 32/32; the indexed-bias and 128-wide FLASH_ATTN_EXT cases (982) with the dedicated kernels
+  off, with `GGML_CUDA_FATTN_VEC_GQA=1`, and with `_PREFILL_V3=1|2`, `_PREFILL_FLAGS_CACHE=1`, `_PREFILL_GRID=2`; the
+  row-list cases with `GGML_CUDA_FATTN_ROWS_WMMA=1|2|4` (138/138) and `3` (55/55); upstream's SITU, L2_CLIP, REL_BIAS,
+  DEPTH_MIX and LOOP_CTRL with `GGML_CUDA_INKLING2_FUSION` on and off (SHORT_CONV with it off aborts in upstream's
+  unfused kernel, as before the rebase). test-flash-attn-indexed-bias passes in the default env, with the server's
+  switches and with `TEST_INDEXED_BIAS_REPLAY=3` + V3 + flags cache; test-rel-pos-fill 576/576; test-suffix-draft passes.
+- Logits against the previous base (fork commit `1b38fde9c` on `42db93ea2`): Nanbeige4.3-3B Q8_0, wikitext 100 x 512
+  and code 8 x 4096, with `GGML_CUDA_Q8_F16_WMMA=1` and unset: mean KLD 0.000000, maximum 6e-5 (the resolution of the
+  logit file), also with `GGML_CUDA_Q8_F16_WMMA_FUSE=0`. Inkling 2 Mini IQ4_NL, q8_0 cache, wikitext 100 x 512, the
+  server's switches: mean KLD 0.000383, maximum 0.087, same top token 99.29%, PPL 7.0992 against 7.0997. The floor, a
+  256-token ubatch against the 512-token one on the same build: 0.002299, maximum 0.33, same top token 98.0%; at 256
+  tokens the two builds agree to the last printed digit.
+- Speed, interleaved rounds on a GPU shared with other jobs (the absolute numbers are below those of FORK.md):
+  Nanbeige4.3-3B Q8_0 llama-bench pp331 / pp512 / pp2048 with `GGML_CUDA_Q8_F16_WMMA=1`: 591, 521 / 563, 646 / 631, 628
+  t/s before and 609, 570 / 769, 666 / 693, 608 after; unset: 430, 419 / 635, 543 / 507, 501 before and 430, 376 /
+  552, 523 / 510, 491 after; tg128 between 17.7 and 21.6 for every arm over five runs each, with the same dispatches
+  and kernels per token with the switch on and off. Op benchmark (`test-backend-ops perf`, MUL_MAT, MUL_MAT_ID,
+  GET_ROWS, FFN_BLOCK, CONV_2D_DW, DSV4_HC_PRE/POST; 496 cases, two rounds): geometric mean of the time 0.987 of the
+  previous base; the bf16 hyper-connection shapes that looked 15-20% slower there are equal in three more rounds.
+- Attention, `test-backend-ops perf -o FLASH_ATTN_EXT` with `FA_PERF_INDEXED_BIAS=3`, q8_0 cache, us per call before ->
+  after: 6 queries at 1280 / 8192 / 16384 / 24576 keys without `GGML_CUDA_FATTN_INKLING_SMALL_SHORT` 126-129 -> 120-129,
+  830-832 -> 504-521, 1667-1697 -> 991-996, 2478-2492 -> 1523-1557 (upstream #31234); with it 80-84 -> 84-86,
+  288 -> 298-311, 535-544 -> 524-551, 723-819 -> 791-820. 65536 keys, one query: 1348-1493 -> 1077-1266 with the
+  dedicated kernel, 1629-1746 -> 1787-1812 without; four queries: 1119-1318 -> 1258-1301 with it, 6996-7006 ->
+  3137-3198 without. The mask-pointer check of FORK.md (32768 keys, one query, q8_0): 657-682 us with the bias,
+  682 without.
+- Not measured at this rebase: llama-bench of Inkling 2 Mini and Qwen4-35B-A3B, and the Qwen4 logits (the machine
+  had no room for them next to the models it was serving).
