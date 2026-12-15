@@ -1237,6 +1237,13 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2304, n, 3072, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  384, n, 2304, {1, 1}, {1, 1}));
     }
+    // Nanbeige4.3-3B (hidden 3072, ffn 10752, 48 heads over 8 K/V heads) q8_0 prompt matmuls: attn_q, attn_k/v, attn_output,
+    // ffn_gate/up, ffn_down; a full batch, a ragged one and fewer columns than a column tile
+    for (int n : { 512, 331, 40 }) {
+        for (auto mk : std::vector<std::pair<int, int>>{ {6144, 3072}, {1024, 3072}, {3072, 6144}, {10752, 3072}, {3072, 10752} }) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
+        }
+    }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
     // Qwen4-35B-A3B prompt batches: the small f32 and bf16 matmuls (beta/alpha, shared expert gate, MoE router, PLE),
@@ -2138,5 +2145,15 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 12288, n, 2048, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 8, true,   512, n, 2048));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 8, false, 2048, n,  512));
+    }
+    // Nanbeige4.3-3B q8_0 prompt matmuls: attn_q, attn_k/v, attn_output, ffn_gate/up, ffn_down
+    // ffn_gate with few columns: where the fp16 WMMA path takes over from MMQ, and its narrower last column tile
+    for (int n : { 32, 48, 64, 96, 128, 192 }) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 10752, n, 3072, {1, 1}, {1, 1}));
+    }
+    for (int n : { 331, 512, 2048 }) {
+        for (auto mk : std::vector<std::pair<int, int>>{ {6144, 3072}, {1024, 3072}, {3072, 6144}, {10752, 3072}, {3072, 10752} }) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
+        }
     }
 }
