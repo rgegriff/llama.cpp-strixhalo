@@ -11333,8 +11333,8 @@ struct test_flash_attn_ext : public test_case {
                 init_tensor_uniform(t, -10.0f, 10.0f);
             } else if (strcmp(t->name, "m") == 0) {
                 const char * mode = getenv("FA_PERF_INDEXED_BIAS");
-                if (mode && atoi(mode) >= 2 && mask_heads == 1) {
-                    // causal mask of queries at the end of the KV (model-like prefill)
+                if (((mode && atoi(mode) >= 2) || getenv("FA_CAUSAL_MASK")) && mask_heads == 1) {
+                    // causal mask of queries at the end of the KV (model-like prefill); FA_CAUSAL_MASK=1: without the bias
                     std::vector<ggml_fp16_t> data(ggml_nelements(t));
                     const int64_t n_kv = t->ne[0];
                     for (int64_t r = 0; r < ggml_nrows(t); ++r) {
@@ -15574,6 +15574,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32,  16, 4, true,  256,  64, 384));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32,  16, 4, false, 256,  64, 384));
+
+    // MiniCPM5-15B-A2.5B Q8_0: 160 experts, 16 used, expert FFN 512 (gate/up read the token once, down reads every slot)
+    for (int64_t n : {1, 7, 32, 64, 100, 512}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 160, 16, true,   512, n, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 160, 16, false, 2048, n,  512));
+    }
+    // few experts with many columns each (several column tiles per expert), 128-row tiles, strided experts, skipped slots
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4, 4, true,  256, 512, 256));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 5, 2, false, 128, 300, 320));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 5, 2, true,  384, 129, 288));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8, 4, false, 256, 128, 256, 384, true, true));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8, 4, true,  256, 128, 256, 0, false, true));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8, true,  256, 512, 128));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8, false, 256, 512, 128));
     // Qwen4-35B-A3B Q8_0 experts (256, 8 used): gate/up 512 x 2048 with broadcast activations, down 2048 x 512,
@@ -17035,6 +17047,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // folded tiles without a mask, with ALiBi, with sinks
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 4096, 4, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 4096, 4, true, false, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    // prompt batches with 4, 8 and 16 query heads per K/V head (MiniCPM5-15B-A2.5B: 32 heads over 2), in the layout of
+    // the tensors and in the cache layout, queries in whole and partial 256 / ratio tiles
+    for (int64_t gqa : {4, 8, 16}) {
+        for (int64_t nb : {16, 61, 64, 96, 317, 512}) {
+            for (int64_t kv : {256, 1024, 4608}) {
+                if (nb == 512 && kv == 256) {
+                    continue;
+                }
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {gqa, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {gqa, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+            }
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 16896, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 3, {16, 1}, 1024, 80, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {3, 1}, 4096, 5, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     // many KV heads: split_k is 0 or 1 on small GPUs, so folded rows take the direct store
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 80, {4, 1}, 512, 8, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
@@ -17363,6 +17390,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_topk_moe({384, 1, 1, 1}, 6, true, true, GATING_FUNC_SQRT_SOFTPLUS, 1.5f, 1, true)); // DeepSeek-V4.1
     test_cases.emplace_back(new test_topk_moe({128, 1, 1, 1}, 8, true, true, GATING_FUNC_SIGMOID, 8.0f, 1, true)); // Inkling 2 Mini
+    for (int64_t n_tok : {1, 7, 512}) {
+        test_cases.emplace_back(new test_topk_moe({160, n_tok, 1, 1}, 16, true, true, GATING_FUNC_SIGMOID, 3.66f)); // MiniCPM5-15B-A2.5B
+    }
 
     // Cover the supported boundaries, common k = 8 shapes, interleaved views and adds, and k = 16 fallback.
     test_cases.emplace_back(new test_moe_reduce(63,  2, 17));
@@ -17372,6 +17402,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
+    for (int64_t n_tok : {1, 7, 512}) {
+        test_cases.emplace_back(new test_moe_reduce(2048, 16, n_tok)); // MiniCPM5-15B-A2.5B
+    }
+    test_cases.emplace_back(new test_moe_reduce(64, 32, 5));
+    test_cases.emplace_back(new test_moe_reduce(64, 33, 5));
     // BF16 experts (a BF16 MUL_MAT_ID result), with and without the expert scale
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, false, false, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, true,  false, GGML_TYPE_BF16));
@@ -18111,6 +18146,29 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 8, true,   512, n, 2048));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 8, false, 2048, n,  512));
     }
+    // MiniCPM5-15B-A2.5B Q8_0 (hidden 2048, 160 experts of 512, 16 used, 32 heads over 2 K/V heads): experts, MoE router,
+    // attn_q/gate, attn_output, attn_k/v, shared expert, at decode and prompt batches
+    for (int n : { 64, 128, 256, 320, 512, 1024, 2048 }) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 160, 16, true,   512, n, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 160, 16, false, 2048, n,  512));
+    }
+    for (int n : { 1, 512, 2048 }) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 160, n, 2048, {1, 1}, {1, 1}));
+        for (auto mk : std::vector<std::pair<int, int>>{ {4096, 2048}, {2048, 4096}, {256, 2048}, {512, 2048}, {2048, 512} }) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
+        }
+    }
+    for (int n : { 1, 512 }) {
+        test_cases.emplace_back(new test_topk_moe({160, n, 1, 1}, 16, true, true, GATING_FUNC_SIGMOID, 3.66f));
+        test_cases.emplace_back(new test_moe_reduce(2048, 16, n));
+    }
+    for (int kv : { 512, 2048, 16896 }) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
+    for (int nb : { 8, 16, 32, 64, 128, 317 }) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 16384, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 16384, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
 
     // Inkling 2 Mini full-attention prefill: one 512-token ubatch at a long KV
     for (int kv : { 1536, 16384, 65536, 131072 }) {
