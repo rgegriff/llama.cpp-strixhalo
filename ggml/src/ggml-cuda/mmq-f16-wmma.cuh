@@ -11,3 +11,10 @@
 
 // returns false when the call is not taken
 bool ggml_cuda_mul_mat_q8_f16_wmma(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+
+// The matmul of the node mm written to dst with an epilogue in the store (GGML_CUDA_Q8_F16_WMMA_FUSE=0 turns these off):
+//   epi 1: dst = product + aux (the residual add that follows the matmul),
+//   epi 2: dst = silu(aux) * product (SwiGLU, aux is the output of the gate matmul).
+// aux has the layout of dst and may be dst. dry_run: only tell whether the call would be taken.
+bool ggml_cuda_mul_mat_q8_f16_wmma_fused(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * mm, ggml_tensor * dst, const ggml_tensor * aux, int epi, bool dry_run);

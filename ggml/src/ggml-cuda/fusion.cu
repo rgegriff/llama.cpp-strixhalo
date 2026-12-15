@@ -9,6 +9,7 @@
 #include "inkling2.cuh"
 #include "mm.cuh"
 #include "mmq-few.cuh"
+#include "mmq-f16-wmma.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
@@ -1936,8 +1937,59 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
 }
 
 // try and fuse nodes and return the number of nodes to skip
+// Prompt-batch matmuls on the fp16 WMMA path (mmq-f16-wmma.cu) with the op that follows them in their store:
+// gate, up, SwiGLU -> the up matmul stores silu(gate) * up; matmul, residual add -> the matmul stores product + residual.
+// The matmul converts its activations to a pool buffer before it writes, so the output may overlap them.
+static int ggml_cuda_try_fuse_q8_f16_wmma(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_tensor * mm = cgraph->nodes[i];
+    if (mm->op != GGML_OP_MUL_MAT || mm->src[0]->type != GGML_TYPE_Q8_0 || !cuda_ctx->stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    const auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const char * a0 = (const char *) a->data;
+        const char * b0 = (const char *) b->data;
+        return a0 < b0 + ggml_backend_buft_get_alloc_size(b->buffer->buft, b) && b0 < a0 + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
+    };
+    // the same data and layout, or apart
+    const auto same_or_apart = [&](const ggml_tensor * a, const ggml_tensor * b) {
+        return (a->data == b->data && ggml_are_same_shape(a, b) && ggml_are_same_stride(a, b)) || !overlap(a, b);
+    };
+
+    if (ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { i + 2 })) {
+        ggml_tensor * gate = mm;
+        ggml_tensor * up   = cgraph->nodes[i + 1];
+        ggml_tensor * glu  = cgraph->nodes[i + 2];
+        const int out_nodes[] = { i + 2 };
+        if (ggml_cuda_should_fuse_mul_mat(up, gate, glu) && ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU &&
+                same_or_apart(glu, gate) && !overlap(glu, up->src[0]) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out_nodes, 1, up->src[1]) &&
+                ggml_cuda_mul_mat_q8_f16_wmma_fused(*cuda_ctx, gate->src[0], gate->src[1], gate, gate, nullptr, 0, true) &&
+                ggml_cuda_mul_mat_q8_f16_wmma_fused(*cuda_ctx, up->src[0], up->src[1], up, glu, gate, 2, true)) {
+            ggml_cuda_mul_mat_q8_f16_wmma_fused(*cuda_ctx, gate->src[0], gate->src[1], gate, gate, nullptr, 0, false);
+            ggml_cuda_mul_mat_q8_f16_wmma_fused(*cuda_ctx, up->src[0], up->src[1], up, glu, gate, 2, false);
+            return 2;
+        }
+    }
+
+    if (ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD }, { i + 1 })) {
+        ggml_tensor * add = cgraph->nodes[i + 1];
+        const ggml_tensor * res = add->src[0] == mm ? add->src[1] : add->src[0];
+        if ((add->src[0] == mm) != (add->src[1] == mm) && res->type == GGML_TYPE_F32 && ggml_are_same_shape(res, add) &&
+                same_or_apart(add, res) && !overlap(add, mm->src[0]) &&
+                ggml_cuda_mul_mat_q8_f16_wmma_fused(*cuda_ctx, mm->src[0], mm->src[1], mm, add, res, 1, true)) {
+            ggml_cuda_mul_mat_q8_f16_wmma_fused(*cuda_ctx, mm->src[0], mm->src[1], mm, add, res, 1, false);
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+    if (int n = ggml_cuda_try_fuse_q8_f16_wmma(cuda_ctx, cgraph, i)) {
         return n;
     }
 
