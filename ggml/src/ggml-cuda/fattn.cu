@@ -8,6 +8,7 @@
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
+#include "fattn-gqa-wmma.cuh"
 #include "fattn-inkling.cuh"
 
 template <int ncols1>
@@ -1286,6 +1287,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         return;
     }
     if (ggml_cuda_flash_attn_ext_inkling_prefill(ctx, dst)) {
+        return;
+    }
+    if (ggml_cuda_flash_attn_ext_gqa_wmma(ctx, dst)) {
         return;
     }
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
