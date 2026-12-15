@@ -1,6 +1,7 @@
 #include "common-arch.cuh"
 #include "common-reduce.cuh"
 #include "mmq-f16-wmma.cuh"
+#include "unary.cuh"
 
 #include <algorithm>
 #include <cstdlib>
@@ -118,15 +119,17 @@ static __global__ void f32_to_f16_cols(
 }
 
 // x: q8_0 [M][K] (stride_row_x bytes per row); y: fp16 [gn*BN][K] with inv_scale[gn*BN]; dst: f32 [N][M]
-// (stride_col_dst floats per column).
+// (stride_col_dst floats per column). EPI: what is stored, with aux laid out like dst (it may be dst itself: every
+// element is read by the thread that writes it): 0 the product, 1 product + aux (a residual), 2 silu(aux) * product
+// (SwiGLU with aux the gate).
 // One workgroup of NW waves: BM = NW*RT*16 rows x BN = TT*16 columns over the whole K, blockIdx.x = column tile,
 // blockIdx.y = row tile. Chunk c + 1 is loaded into registers while chunk c is computed; the weights are converted
 // when they are stored. RT*TT accumulators of 8 registers: 2 x 8 leaves room for the staging registers below the
 // 256 VGPR limit (a kernel that spills runs 3x slower).
-template <int NW, int RT, int TT>
+template <int NW, int RT, int TT, int EPI>
 static __global__ __launch_bounds__(32*NW, 2) void mul_mat_q8_0_f16(
         const char * __restrict__ x, const char * __restrict__ y, const float * __restrict__ inv_scale,
-        float * __restrict__ dst, const int nchunks, const int stride_row_x, const int N, const int stride_col_dst) {
+        float * dst, const float * aux, const int nchunks, const int stride_row_x, const int N, const int stride_col_dst) {
     constexpr int NT  = 32*NW;
     constexpr int BM  = NW*RT*16;
     constexpr int BN  = TT*16;
@@ -247,11 +250,18 @@ static __global__ __launch_bounds__(32*NW, 2) void mul_mat_q8_0_f16(
         for (int e = 0; e < 8; ++e) {
             const int j = t*16 + 2*e + hl;
             if (j < ntok) {
-                const float sc   = inv_scale[col0 + j];
-                float *     dcol = dst + (int64_t) (col0 + j) * stride_col_dst + row0 + wid*RT*16 + r;
+                const float   sc   = inv_scale[col0 + j];
+                const int64_t off  = (int64_t) (col0 + j) * stride_col_dst + row0 + wid*RT*16 + r;
+                float *       dcol = dst + off;
 #pragma unroll
                 for (int a = 0; a < RT; ++a) {
-                    dcol[a*16] = acc[a][t][e] * sc;
+                    float v = acc[a][t][e] * sc;
+                    if constexpr (EPI == 1) {
+                        v += aux[off + a*16];
+                    } else if constexpr (EPI == 2) {
+                        v = ggml_cuda_op_silu_single(aux[off + a*16]) * v;
+                    }
+                    dcol[a*16] = v;
                 }
             }
         }
@@ -285,6 +295,11 @@ static __global__ void mul_mat_q8_0_ref(
 } // namespace q8_f16_wmma
 
 bool ggml_cuda_mul_mat_q8_f16_wmma(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    return ggml_cuda_mul_mat_q8_f16_wmma_fused(ctx, src0, src1, dst, dst, nullptr, 0, false);
+}
+
+bool ggml_cuda_mul_mat_q8_f16_wmma_fused(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * mm, ggml_tensor * dst, const ggml_tensor * aux, const int epi, const bool dry_run) {
 #if defined(GGML_USE_HIP)
     using namespace q8_f16_wmma;
     // 0: off; 1: on with the default minimum of src1 columns; n > 1: on from n columns
@@ -300,8 +315,8 @@ bool ggml_cuda_mul_mat_q8_f16_wmma(ggml_backend_cuda_context & ctx, const ggml_t
     if (!GGML_CUDA_CC_IS_RDNA3_5(cc) || !amd_wmma_available(cc)) {
         return false;
     }
-    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ggml_prec_get_acc(dst) == GGML_PREC_F32 ||
-        ggml_prec_get_src(dst, 1) == GGML_PREC_F32 || ggml_get_src_scale(dst, 0) != NULL) {
+    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ggml_prec_get_acc(mm) == GGML_PREC_F32 ||
+        ggml_prec_get_src(mm, 1) == GGML_PREC_F32 || ggml_get_src_scale(mm, 0) != NULL) {
         return false;
     }
     const int64_t K = src0->ne[0];
@@ -311,7 +326,17 @@ bool ggml_cuda_mul_mat_q8_f16_wmma(ggml_backend_cuda_context & ctx, const ggml_t
         dst->ne[0] != M || dst->ne[1] != N || dst->ne[2] != 1 || dst->ne[3] != 1) {
         return false;
     }
-    // 8 waves (256 rows) per workgroup when the rows allow it: fewer reads of the activations per row
+    if ((epi != 0) != (aux != nullptr)) {
+        return false;
+    }
+    if (aux != nullptr && (aux->type != GGML_TYPE_F32 || !ggml_are_same_shape(aux, dst) || aux->nb[0] != dst->nb[0] ||
+                           aux->nb[1] != dst->nb[1] || (uintptr_t) aux->data % 4 != 0)) {
+        return false;
+    }
+    static const bool no_fusion = [] { const char * e = getenv("GGML_CUDA_Q8_F16_WMMA_FUSE"); return e != nullptr && atoi(e) == 0; }();
+    if (epi != 0 && no_fusion) {
+        return false;
+    }
     // column tiles of at most 128 columns, all of the same width (16 x 1..8): one launch, and the columns past N are
     // the fewest. A second launch for a narrower last tile was measured and is slower than the padding.
     const int64_t gn = (N + 127) / 128;
@@ -328,10 +353,14 @@ bool ggml_cuda_mul_mat_q8_f16_wmma(ggml_backend_cuda_context & ctx, const ggml_t
         return false;
     }
 
+    if (dry_run) {
+        return true;
+    }
+
     cudaStream_t stream = ctx.stream();
 
     static const bool ref = [] { const char * e = getenv("GGML_CUDA_Q8_F16_WMMA_REF"); return e != nullptr && atoi(e) != 0; }();
-    if (ref) {
+    if (ref && epi == 0) {
         mul_mat_q8_0_ref<<<dim3((unsigned) ((M + 255) / 256), (unsigned) N, 1), 256, 0, stream>>>(
             (const char *) src0->data, (const float *) src1->data, (float *) dst->data, (int) (K / 32), (int64_t) src0->nb[1],
             (int64_t) (src1->nb[1] / 4), (int) M, (int64_t) (dst->nb[1] / 4));
@@ -348,20 +377,23 @@ bool ggml_cuda_mul_mat_q8_f16_wmma(ggml_backend_cuda_context & ctx, const ggml_t
         (const float *) src1->data, (int64_t) (src1->nb[1] / 4), (uint2 *) y_f16, (float *) inv_scale, (int) (K / 4), (int) N);
     CUDA_CHECK(cudaGetLastError());
 
-    using kernel_t = void (*)(const char *, const char *, const float *, float *, int, int, int, int);
-    static const kernel_t kernels[2][8] = {
-        { mul_mat_q8_0_f16<4, 2, 1>, mul_mat_q8_0_f16<4, 2, 2>, mul_mat_q8_0_f16<4, 2, 3>, mul_mat_q8_0_f16<4, 2, 4>,
-          mul_mat_q8_0_f16<4, 2, 5>, mul_mat_q8_0_f16<4, 2, 6>, mul_mat_q8_0_f16<4, 2, 7>, mul_mat_q8_0_f16<4, 2, 8> },
-        { mul_mat_q8_0_f16<8, 2, 1>, mul_mat_q8_0_f16<8, 2, 2>, mul_mat_q8_0_f16<8, 2, 3>, mul_mat_q8_0_f16<8, 2, 4>,
-          mul_mat_q8_0_f16<8, 2, 5>, mul_mat_q8_0_f16<8, 2, 6>, mul_mat_q8_0_f16<8, 2, 7>, mul_mat_q8_0_f16<8, 2, 8> },
+    using kernel_t = void (*)(const char *, const char *, const float *, float *, const float *, int, int, int, int);
+#define Q8F16_ROW(NW, EPI) \
+    { mul_mat_q8_0_f16<NW, 2, 1, EPI>, mul_mat_q8_0_f16<NW, 2, 2, EPI>, mul_mat_q8_0_f16<NW, 2, 3, EPI>, mul_mat_q8_0_f16<NW, 2, 4, EPI>, \
+      mul_mat_q8_0_f16<NW, 2, 5, EPI>, mul_mat_q8_0_f16<NW, 2, 6, EPI>, mul_mat_q8_0_f16<NW, 2, 7, EPI>, mul_mat_q8_0_f16<NW, 2, 8, EPI> }
+    static const kernel_t kernels[3][2][8] = {
+        { Q8F16_ROW(4, 0), Q8F16_ROW(8, 0) },
+        { Q8F16_ROW(4, 1), Q8F16_ROW(8, 1) },
+        { Q8F16_ROW(4, 2), Q8F16_ROW(8, 2) },
     };
-    kernels[NW == 8][TT - 1]<<<dim3((unsigned) gn, (unsigned) (M / BM), 1), NT, (size_t) (BM + BN) * STRIDE, stream>>>(
-        (const char *) src0->data, y_f16, inv_scale, (float *) dst->data, (int) (K / BK), (int) src0->nb[1], (int) N,
-        (int) (dst->nb[1] / 4));
+#undef Q8F16_ROW
+    kernels[epi][NW == 8][TT - 1]<<<dim3((unsigned) gn, (unsigned) (M / BM), 1), NT, (size_t) (BM + BN) * STRIDE, stream>>>(
+        (const char *) src0->data, y_f16, inv_scale, (float *) dst->data, aux ? (const float *) aux->data : nullptr,
+        (int) (K / BK), (int) src0->nb[1], (int) N, (int) (dst->nb[1] / 4));
     CUDA_CHECK(cudaGetLastError());
     return true;
 #else
-    GGML_UNUSED_VARS(ctx, src0, src1, dst);
+    GGML_UNUSED_VARS(ctx, src0, src1, mm, dst, aux, epi, dry_run);
     return false;
 #endif
 }

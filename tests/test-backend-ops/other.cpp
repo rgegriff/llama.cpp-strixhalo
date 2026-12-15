@@ -277,6 +277,53 @@ struct test_glu_split : public test_case {
     }
 };
 
+// a feed-forward block as models build it: gate and up projections of the same activations, SwiGLU, down projection,
+// residual add (backends may fuse up + SwiGLU and down + add into the matmuls)
+struct test_ffn_block : public test_case {
+    const ggml_type type_w;
+    const int64_t n_embd;
+    const int64_t n_ff;
+    const int64_t n;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "FFN_BLOCK";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(type_w, n_embd, n_ff, n);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_ffn_block(ggml_type type_w, int64_t n_embd, int64_t n_ff, int64_t n)
+        : type_w(type_w), n_embd(n_embd), n_ff(n_ff), n(n) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n);
+        ggml_set_param(x);
+        ggml_set_name(x, "x");
+
+        ggml_tensor * w_gate = ggml_new_tensor_2d(ctx, type_w, n_embd, n_ff);
+        ggml_tensor * w_up   = ggml_new_tensor_2d(ctx, type_w, n_embd, n_ff);
+        ggml_tensor * w_down = ggml_new_tensor_2d(ctx, type_w, n_ff, n_embd);
+        ggml_set_name(w_gate, "w_gate");
+        ggml_set_name(w_up,   "w_up");
+        ggml_set_name(w_down, "w_down");
+
+        ggml_tensor * gate = ggml_mul_mat(ctx, w_gate, x);
+        ggml_tensor * up   = ggml_mul_mat(ctx, w_up, x);
+        ggml_tensor * act  = ggml_glu_split(ctx, gate, up, GGML_GLU_OP_SWIGLU);
+        ggml_tensor * down = ggml_mul_mat(ctx, w_down, act);
+        ggml_tensor * out  = ggml_add(ctx, down, x);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 struct test_swiglu_oai : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne_a;
@@ -5024,6 +5071,12 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_falcon(1));
     test_cases.emplace_back(new test_falcon(2));
 #endif
+    // feed-forward blocks with q8_0 weights at prompt-batch sizes, and Nanbeige4.3-3B's
+    for (int n : { 40, 64, 331 }) {
+        test_cases.emplace_back(new test_ffn_block(GGML_TYPE_Q8_0, 512, 1024, n));
+        test_cases.emplace_back(new test_ffn_block(GGML_TYPE_Q8_0, 384, 896, n));
+    }
+    test_cases.emplace_back(new test_ffn_block(GGML_TYPE_Q8_0, 3072, 10752, 331));
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
@@ -5289,5 +5342,8 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     // 2/4-wide coverage
     for (int n : { 128, 256 }) {
         test_cases.emplace_back(new test_l2_norm(GGML_TYPE_F32, { n, 16, 16, 1 }, 1e-12f, false, false));
+    }
+    for (int n : { 331, 512 }) {
+        test_cases.emplace_back(new test_ffn_block(GGML_TYPE_Q8_0, 3072, 10752, n));
     }
 }
