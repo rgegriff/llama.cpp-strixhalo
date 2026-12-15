@@ -68,10 +68,15 @@ All are environment variables read once per process. Unset means the default.
 | `GGML_CUDA_Q8_F16_WMMA` | off | RDNA 3.5, prompt batches: dense Q8_0 `MUL_MAT` (2-D, rows % 128, K % 32, f32 activations, at least 48 columns; `=<n>` sets that minimum) on the f32-accumulating fp16 WMMA (`mmq-f16-wmma.cu`). The activations are rounded to fp16 once per call (each column scaled by a power of two), the weights are staged as fp16 with their block scale, 256 rows x up to 128 columns per workgroup. ffn_gate 10752 x 3072 at 512 columns: 2.63 -> 1.77 ms; Nanbeige4.3-3B Q8_0 pp512 838 -> 1150-1170 t/s. Not bit-identical to MMQ and closer to f32-activation arithmetic (mean KLD against it 0.0008 where MMQ has 0.0037). | leave unset; `1` for a Q8_0 dense model whose prompt speed matters |
 | `GGML_CUDA_Q8_F16_WMMA_FUSE` | on (only with the switch above) | The residual `ADD` after a matmul and the SwiGLU after the gate/up matmuls are written by the matmul kernel as it stores its sums; same logits. `0` runs them as separate ops. | leave unset |
 | `GGML_CUDA_Q8_F16_WMMA_REF` | off | Measurement only: the matmuls that `GGML_CUDA_Q8_F16_WMMA` would take run in a naive kernel with f32 activations and f32 sums (far slower: minutes for a few thousand tokens), the reference for KLD comparisons of activation precision. | leave unset |
+| `GGML_CUDA_Q8_F16_WMMA_ID` | off | RDNA 3.5, prompt batches: `MUL_MAT_ID` with Q8_0 experts whose K is at least their row count (the gate and up projections) on the same fp16 WMMA kernel, when the experts get 40 columns each on average (`=<n>` sets that average; 160 experts with 16 used: from 400 tokens). The (token, slot) columns are sorted by expert and every expert runs its columns in tiles of up to 128. MiniCPM5-15B-A2.5B gate/up (512 x 2048, 160 experts, 16 used): 2.07 -> 1.93 ms at 512 tokens, 5.8 -> 3.4-4.8 ms at 2048 in the op benchmark. Not bit-identical to MMQ. `GGML_CUDA_Q8_F16_WMMA_ID_ANY_K=1` also takes the experts with a short K (the down projection; measured slower than MMQ). | leave unset; `1` for a Q8_0 MoE model read with large ubatches |
+| `GGML_CUDA_FATTN_GQA_WMMA` | off | RDNA 3: attention over 16 queries and more (`=<n>` sets that minimum) for 4, 8 or 16 query heads per K/V head, head size 128, an f16 cache and a mask as the only bias, on the fp16 WMMA with f32 accumulation (`fattn-gqa-wmma.cu`). A pass over the keys of a K/V head serves 256 query rows (64 in the generic WMMA kernel). 32 heads over 2 K/V heads, 512 queries: 0.89 -> 0.21 ms at 512 keys, 22.3 -> 7.1 ms at 16896 keys; MiniCPM5-15B-A2.5B pp512 at 16384 tokens of depth about 2x. Not bit-identical to the generic kernel (the logits move by what a different ubatch size moves them). `GGML_CUDA_FATTN_GQA_WMMA_SPLITS=<n>` forces the K/V split count. | leave unset; `1` for such a model |
+| `GGML_CUDA_TOPK_MOE_160` | off | `1`: upstream's fused MoE router top-k (`topk_moe_cuda`) also takes 160 experts (MiniCPM5-15B-A2.5B): sigmoid, selection bias, top 16, weight normalization and scale in one kernel instead of 8 ops per layer. It multiplies by the reciprocal of the weight sum where the separate ops divide; on this model that moves the logits like any other arithmetic change (mean KLD 0.004, the ubatch-size floor) | leave unset; `1` for this model |
+| `GGML_CUDA_MOE_REDUCE_WIDE` | off | `1`: upstream's fused weighted sum of the expert outputs takes up to 32 used experts instead of 15 (its matcher's node list no longer goes through the 31-node helper). MiniCPM5-15B-A2.5B (16 used) at 512 tokens: a 67 MB `MUL` and two add chains, 1.31 ms per layer, become one kernel of 0.41-0.51 ms. Same sums in the same order; the logits move at the ubatch-size floor (the kernel's multiply-add may contract) | leave unset; `1` for this model |
 | `--spec-type suffix`, `LLAMA_SPEC_SUFFIX` | off | session-wide suffix drafter after SuffixDecoding (arXiv 2411.04975), see below. `LLAMA_SPEC_SUFFIX=key=value,...` overrides its parameters and does nothing without the spec type | leave `suffix` out of `--spec-type` |
 | `LLAMA_SERVER_CKPT_KEEP_RESTORED` | off | llama-server, models with a recurrent state: a prompt that starts from a restored context checkpoint takes its first checkpoint at the place it was restored from, i.e. it copies the state it just loaded back out of the device. `1` keeps the restored checkpoint (moved to the end of the list, protected from eviction like one made by the current task) when its token count and positions match and nothing was decoded in between; `2` saves it anyway, compares the bytes with the restored one and logs the result (debug). One state copy less per request; same outputs | leave unset |
 | `LLAMA_SERVER_CKPT_MERGE_NEAR` | off | llama-server: `N` > 0 drops the prompt break (and its checkpoint) at the start of the last user message when another checkpoint lies at most `N` tokens before it, so a short follow-up turn is two passes instead of three. An edit of the last message then restores that earlier checkpoint and re-reads up to `N` more tokens. It changes how the prompt is split into batches, and results are not bit-identical across batch splits (with or without this switch a cached prompt and the same prompt read from scratch can differ at near-tied tokens) | leave unset |
 | `LLAMA_SERVER_CKPT_BUF_POOL` | off | llama-server: `1` takes the host buffer of a context checkpoint's target state from a pool: the buffers of erased checkpoints, plus one spare that a helper thread allocates and touches ahead of time (up to 3 idle buffers). Most of the checkpoint copy time was the kernel mapping the pages of a new buffer (88.7 MiB: ~25 ms -> ~5 ms). Same bytes in the checkpoint | leave unset |
+| `LLAMA_SERVER_SPEC_MAX_SLOTS` | off | llama-server with a draft: `N` > 0 starts no new draft while more than `N` slots generate. A batch of several slots already shares the pass over the target; with a target whose cost grows with the tokens of the batch (MoE experts) the rejected draft tokens of every slot cost more than the accepted ones save. Outputs are what the same slots give without a draft | leave unset |
 | `LLAMA_SERVER_PASS_TIMING` | off | llama-server: `1` logs one line per decoded batch (target enqueue, synchronize, draft mirror) and per context checkpoint (target and draft copy time and size), and waits for the target before a checkpoint so the copy is timed alone; `2` also synchronizes both contexts after every batch, so the device time lands on the batch that queued it (changes what it measures) | leave unset |
 | `LLAMA_UBATCH_TIMING` | off | `1`: one line per ubatch with the host time of each phase: graph build, graph allocation, `set_inputs`, compute enqueue, and whether the previous graph was reused | leave unset |
 | `GGML_CUDA_OP_STATS` | off | `1`: count dispatched ops and fused chains per graph evaluation; `2`: also synchronize and time each kind of op (slow) | leave unset |
@@ -137,6 +142,22 @@ tg128 unchanged (28.4); classification-shaped requests through llama-server (~33
 660 -> 920-935 t/s with one slot, 890-940 with 4 to 16 slots. Profile, floors, ablations, the KLD reference and what
 did not pay: `kernel-research/nanbeige-prefill/NOTES.md`.
 
+## MiniCPM5-15B-A2.5B
+
+MoE model with 160 experts of 512 (16 used per token), 32 query heads over 2 K/V heads, Q8_0. Switches that help it,
+all off by default: `GGML_CUDA_TOPK_MOE_160=1` and `GGML_CUDA_MOE_REDUCE_WIDE=1` (the router's top-k chain and the
+weighted sum of the expert outputs as one kernel each: 775 -> 532 dispatches per decoded token),
+`GGML_CUDA_FATTN_GQA_WMMA=1` (prompt-batch attention, 3-4x per call), `GGML_CUDA_Q8_F16_WMMA=1` and
+`GGML_CUDA_Q8_F16_WMMA_ID=1` (dense and expert gate/up matmuls of a Q8_0 file on the fp16 WMMA).
+Q8_0, llama-bench medians over interleaved rounds: pp512 1400-1450 -> 1750-1870 t/s, pp2048 1340 -> 1810-1830 (2280-2300
+with `-ub 2048`, where the base build has 1370-1530), tg128 62 -> 64.5; at 16384 tokens of depth pp512 530-540 ->
+1120-1130 and pp2048 505-515 -> 1080, tg128 53.5 -> 55.3. Q4_K_M with the two fusions and the attention kernel: pp2048
+1485 -> 1800, tg128 87.7 -> 92.7, pp512 at depth 16384 560 -> 1050-1100. With every switch unset the logits of the base
+build are reproduced; with them the mean KLD is 0.005, where a 256-token ubatch against a 512-token one gives 0.004.
+The DSpark draft of this model does not pay (within 4-6% of no draft at its best setting, a loss on prose and with
+several slots); `LLAMA_SERVER_SPEC_MAX_SLOTS=1` keeps a server that has it at the no-draft speed under load.
+Profile, floors, the KLD table and what did not pay: `kernel-research/minicpm5/NOTES.md`.
+
 ## Suffix drafter
 
 `--spec-type suffix` adds a drafter without a model (`common/suffix-draft.*`). It keeps one token log per server
@@ -172,6 +193,10 @@ compares speed, acceptance and outputs between two runs).
 
 ## Tests
 
+`-o FLASH_ATTN_EXT` has prompt-batch cases with 4, 8 and 16 query heads per K/V head (with `GGML_CUDA_FATTN_GQA_WMMA=1`;
+`FA_CAUSAL_MASK=1` gives them the mask of a prompt batch instead of a random one), `-o MUL_MAT_ID` the
+MiniCPM5-15B-A2.5B expert shapes (with `GGML_CUDA_Q8_F16_WMMA_ID=1`), `-o TOPK_MOE` and `-o MOE_REDUCE` its router and
+its 16-expert sum (with `GGML_CUDA_TOPK_MOE_160=1` and `GGML_CUDA_MOE_REDUCE_WIDE=1`).
 `-o MUL_MAT` (with `GGML_CUDA_Q8_F16_WMMA=1`) has the Nanbeige4.3-3B q8_0 shapes at 32..2048 columns and `-o FFN_BLOCK` the
 gate/up/SwiGLU/down/add chain that the same switch fuses.
 `-o SSM_CONV_STATE` has the prompt-batch cases of the fused conv state, `-o MUL_MAT` (with `GGML_CUDA_BF16_WMMA=2`) the
