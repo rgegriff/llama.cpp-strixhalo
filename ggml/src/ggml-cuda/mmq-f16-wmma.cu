@@ -1,0 +1,367 @@
+#include "common-arch.cuh"
+#include "common-reduce.cuh"
+#include "mmq-f16-wmma.cuh"
+
+#include <algorithm>
+#include <cstdlib>
+
+namespace q8_f16_wmma {
+
+constexpr int BK     = 32;                  // K per chunk: one q8_0 block per row
+constexpr int STRIDE = BK*2 + 16;           // bytes per staged row or column: BK fp16 + 16 pad (conflict-free b128 reads)
+constexpr int MIN_COLS_DEFAULT = 48;         // MMQ is faster below (10752 x 3072: 32 columns 0.28 ms against 0.31 ms)
+
+#if defined(GGML_USE_HIP)
+
+typedef __attribute__((ext_vector_type(16))) _Float16 halfx16;
+typedef __attribute__((ext_vector_type(8)))  float    floatx8;
+typedef __attribute__((ext_vector_type(4)))  uint32_t u32x4;
+
+// A = 16 columns x K (activations), B = K x 16 rows (weights): D lane l holds row l%16 for the columns 2e + l/16.
+static __device__ __forceinline__ floatx8 wmma_f16(const halfx16 a, const halfx16 b, const floatx8 c) {
+#if defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#else
+    GGML_UNUSED_VARS(a, b);
+    NO_DEVICE_CODE;
+    return c;
+#endif
+}
+
+static __device__ __forceinline__ halfx16 ld_frag(const char * p) {
+    union {
+        u32x4   u[2];
+        halfx16 h;
+    } r;
+    r.u[0] = ((const u32x4 *) p)[0];
+    r.u[1] = ((const u32x4 *) p)[1];
+    return r.h;
+}
+
+// 16 bytes at any address
+struct __attribute__((packed)) u32x4_unaligned {
+    u32x4 v;
+};
+
+static __device__ __forceinline__ uint32_t f16_bits(const float f) {
+    union {
+        _Float16       h;
+        unsigned short u;
+    } r;
+    r.h = (_Float16) f;
+    return r.u;
+}
+
+// 4 int8 times the block scale -> 4 fp16 (the product is exact in f32 and rounded once)
+static __device__ __forceinline__ uint2 i8x4_to_f16(const uint32_t q, const float d) {
+    const uint32_t h0 = f16_bits((float) (int8_t) (q      ) * d);
+    const uint32_t h1 = f16_bits((float) (int8_t) (q >>  8) * d);
+    const uint32_t h2 = f16_bits((float) (int8_t) (q >> 16) * d);
+    const uint32_t h3 = f16_bits((float) (int8_t) (q >> 24) * d);
+    return uint2{h0 | (h1 << 16), h2 | (h3 << 16)};
+}
+
+// src1 f32 [N][K] -> fp16 [N padded to BN][K], one workgroup per column. Each column is scaled by a power of two that
+// puts its largest magnitude in [2^14, 2^15), so no finite activation overflows fp16 and the small ones keep their
+// bits; inv_scale[col] undoes it on the sums. The padding columns are zero.
+static __global__ void f32_to_f16_cols(
+        const float * __restrict__ src, const int64_t ld_src, uint2 * __restrict__ dst, float * __restrict__ inv_scale,
+        const int K4, const int N) {
+    const int col = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int nt  = blockDim.x;
+    uint2 * d = dst + (int64_t) col * K4;
+    if (col >= N) {
+        for (int i = tid; i < K4; i += nt) {
+            d[i] = uint2{0u, 0u};
+        }
+        if (tid == 0) {
+            inv_scale[col] = 1.0f;
+        }
+        return;
+    }
+    const float4 * s = (const float4 *) (src + (int64_t) col * ld_src);
+    float m = 0.0f;
+    for (int i = tid; i < K4; i += nt) {
+        const float4 v = s[i];
+        m = fmaxf(fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))), m);
+    }
+    __shared__ float red[32];
+    m = warp_reduce_max<32>(m);
+    if (tid % 32 == 0) {
+        red[tid / 32] = m;
+    }
+    __syncthreads();
+    m = tid < nt / 32 ? red[tid] : 0.0f;
+    m = warp_reduce_max<32>(m);   // the first wave holds the maximum of the column
+    __syncthreads();
+    if (tid < 32) {
+        red[0] = m;
+    }
+    __syncthreads();
+    m = red[0];
+    // 2^(14 - floor(log2(m))) for a normal finite m, else 1
+    const int e = (int) ((__float_as_uint(m) >> 23) & 0xff) - 127;
+    const int p = e > -127 && e < 128 ? 14 - e : 0;
+    const float sc  = __uint_as_float((uint32_t) (p + 127) << 23);
+    for (int i = tid; i < K4; i += nt) {
+        float4 v = s[i];
+        v.x = fminf(fmaxf(v.x * sc, -65504.0f), 65504.0f);
+        v.y = fminf(fmaxf(v.y * sc, -65504.0f), 65504.0f);
+        v.z = fminf(fmaxf(v.z * sc, -65504.0f), 65504.0f);
+        v.w = fminf(fmaxf(v.w * sc, -65504.0f), 65504.0f);
+        d[i] = uint2{f16_bits(v.x) | (f16_bits(v.y) << 16), f16_bits(v.z) | (f16_bits(v.w) << 16)};
+    }
+    if (tid == 0) {
+        inv_scale[col] = __uint_as_float((uint32_t) (127 - p) << 23);
+    }
+}
+
+// x: q8_0 [M][K] (stride_row_x bytes per row); y: fp16 [gn*BN][K] with inv_scale[gn*BN]; dst: f32 [N][M]
+// (stride_col_dst floats per column).
+// One workgroup of NW waves: BM = NW*RT*16 rows x BN = TT*16 columns over the whole K, blockIdx.x = column tile,
+// blockIdx.y = row tile. Chunk c + 1 is loaded into registers while chunk c is computed; the weights are converted
+// when they are stored. RT*TT accumulators of 8 registers: 2 x 8 leaves room for the staging registers below the
+// 256 VGPR limit (a kernel that spills runs 3x slower).
+template <int NW, int RT, int TT>
+static __global__ __launch_bounds__(32*NW, 2) void mul_mat_q8_0_f16(
+        const char * __restrict__ x, const char * __restrict__ y, const float * __restrict__ inv_scale,
+        float * __restrict__ dst, const int nchunks, const int stride_row_x, const int N, const int stride_col_dst) {
+    constexpr int NT  = 32*NW;
+    constexpr int BM  = NW*RT*16;
+    constexpr int BN  = TT*16;
+    constexpr int NWL = (BM + NT - 1) / NT;                 // weight rows staged per thread
+    constexpr int NY  = (BN * (BK*2/16) + NT - 1) / NT;     // 16-byte loads of the column tile per thread and chunk
+    constexpr bool w_all = NWL*NT == BM;                    // else only the first BM threads stage a row
+    constexpr bool y_all = NY*NT == BN * (BK*2/16);         // else the last loads of a thread are past the tile
+
+    extern __shared__ __align__(16) char lds[];
+    char * wl = lds;
+    char * yl = lds + BM * STRIDE;
+
+    const int tid  = threadIdx.x;
+    const int wid  = tid / 32;
+    const int lane = tid % 32;
+    const int r    = lane % 16;
+    const int hl   = lane / 16;
+
+    const int col0 = blockIdx.x * BN;
+    const int row0 = blockIdx.y * BM;
+    const int ntok = min(BN, N - col0);
+
+    // the loads of thread tid: weight rows tid + i*NT, 16 bytes tid % 4 of the columns tid / 4 + i*NT/4
+    static_assert(BK*2/16 == 4 && NT % 4 == 0, "column tile loads");
+    static_assert((NY - 1)*NT < 4*BN, "no thread without a column tile load in its last slot");
+    const int64_t y_stride = (int64_t) nchunks * (BK*2);
+    const int64_t y_step   = (int64_t) (NT/4) * y_stride;
+    const int64_t x_step   = (int64_t) NT * stride_row_x;
+    const char *  xp       = x + (int64_t) (row0 + tid) * stride_row_x;
+    const char *  yp       = y + (int64_t) (col0 + tid/4) * y_stride + (tid % 4) * 16;
+
+    u32x4    wreg0[NWL], wreg1[NWL];
+    uint32_t dreg[NWL];
+    u32x4    yreg[NY];
+
+    auto load_chunk = [&]() {
+#pragma unroll
+        for (int i = 0; i < NWL; ++i) {
+            if (w_all || tid < BM) {
+                // block_q8_0: the f16 scale, then 32 int8
+                const char * blk = xp + i * x_step;
+                dreg[i]  = *(const unsigned short *) blk;
+                wreg0[i] = ((const u32x4_unaligned *) (blk + 2))->v;
+                wreg1[i] = ((const u32x4_unaligned *) (blk + 18))->v;
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < NY; ++i) {
+            if (y_all || i*NT + tid < 4*BN) {
+                yreg[i] = *(const u32x4 *) (yp + i * y_step);
+            }
+        }
+        xp += sizeof(block_q8_0);
+        yp += BK*2;
+    };
+    auto store_chunk = [&]() {
+#pragma unroll
+        for (int i = 0; i < NWL; ++i) {
+            if (w_all || tid < BM) {
+                const float d = __half2float(__ushort_as_half((unsigned short) dreg[i]));
+                uint2 * w = (uint2 *) (wl + (i*NT + tid) * STRIDE);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    w[j]     = i8x4_to_f16(wreg0[i][j], d);
+                    w[4 + j] = i8x4_to_f16(wreg1[i][j], d);
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < NY; ++i) {
+            const int idx = i*NT + tid;
+            if (y_all || i*NT + tid < 4*BN) {
+                *(u32x4 *) (yl + (idx / 4) * STRIDE + (idx % 4) * 16) = yreg[i];
+            }
+        }
+    };
+
+    floatx8 acc[RT][TT];
+#pragma unroll
+    for (int a = 0; a < RT; ++a) {
+#pragma unroll
+        for (int t = 0; t < TT; ++t) {
+            acc[a][t] = floatx8{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        }
+    }
+
+    load_chunk();
+    for (int c = 0; c < nchunks; ++c) {
+        store_chunk();
+        __syncthreads();
+        if (c + 1 < nchunks) {
+            load_chunk();
+        }
+#pragma unroll
+        for (int s = 0; s < BK/16; ++s) {
+            halfx16 wf[RT];
+#pragma unroll
+            for (int a = 0; a < RT; ++a) {
+                wf[a] = ld_frag(wl + (wid*RT*16 + a*16 + r) * STRIDE + s*32);
+            }
+#pragma unroll
+            for (int t = 0; t < TT; ++t) {
+                // the padding columns of the last tile are zero in y
+                const halfx16 yf = ld_frag(yl + (t*16 + r) * STRIDE + s*32);
+#pragma unroll
+                for (int a = 0; a < RT; ++a) {
+                    acc[a][t] = wmma_f16(yf, wf[a], acc[a][t]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // D fragment: the lane holds row r of each of its row tiles for the columns 2e + hl of each 16-column tile
+#pragma unroll
+    for (int t = 0; t < TT; ++t) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int j = t*16 + 2*e + hl;
+            if (j < ntok) {
+                const float sc   = inv_scale[col0 + j];
+                float *     dcol = dst + (int64_t) (col0 + j) * stride_col_dst + row0 + wid*RT*16 + r;
+#pragma unroll
+                for (int a = 0; a < RT; ++a) {
+                    dcol[a*16] = acc[a][t][e] * sc;
+                }
+            }
+        }
+    }
+}
+
+// reference for measurements (GGML_CUDA_Q8_F16_WMMA_REF=1): the same product with f32 activations and f32 sums
+static __global__ void mul_mat_q8_0_ref(
+        const char * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
+        const int nblk, const int64_t stride_row_x, const int64_t ld_y, const int M, const int64_t stride_col_dst) {
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    const int col = blockIdx.y;
+    if (row >= M) {
+        return;
+    }
+    const block_q8_0 * xr = (const block_q8_0 *) (x + row * stride_row_x);
+    const float *      yc = y + col * ld_y;
+    float sum = 0.0f;
+    for (int b = 0; b < nblk; ++b) {
+        float sb = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            sb += (float) xr[b].qs[i] * yc[b*32 + i];
+        }
+        sum += sb * __half2float(__ushort_as_half(*(const unsigned short *) &xr[b].d));
+    }
+    dst[col * stride_col_dst + row] = sum;
+}
+
+#endif // defined(GGML_USE_HIP)
+
+} // namespace q8_f16_wmma
+
+bool ggml_cuda_mul_mat_q8_f16_wmma(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+#if defined(GGML_USE_HIP)
+    using namespace q8_f16_wmma;
+    // 0: off; 1: on with the default minimum of src1 columns; n > 1: on from n columns
+    static const int min_cols = [] {
+        const char * e = getenv("GGML_CUDA_Q8_F16_WMMA");
+        const int    v = e != nullptr ? atoi(e) : 0;
+        return v == 1 ? MIN_COLS_DEFAULT : v;
+    }();
+    if (min_cols <= 0 || src0->type != GGML_TYPE_Q8_0) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!GGML_CUDA_CC_IS_RDNA3_5(cc) || !amd_wmma_available(cc)) {
+        return false;
+    }
+    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ggml_prec_get_acc(dst) == GGML_PREC_F32 ||
+        ggml_prec_get_src(dst, 1) == GGML_PREC_F32 || ggml_get_src_scale(dst, 0) != NULL) {
+        return false;
+    }
+    const int64_t K = src0->ne[0];
+    const int64_t M = src0->ne[1];
+    const int64_t N = src1->ne[1];
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || src1->ne[0] != K ||
+        dst->ne[0] != M || dst->ne[1] != N || dst->ne[2] != 1 || dst->ne[3] != 1) {
+        return false;
+    }
+    // 8 waves (256 rows) per workgroup when the rows allow it: fewer reads of the activations per row
+    // column tiles of at most 128 columns, all of the same width (16 x 1..8): one launch, and the columns past N are
+    // the fewest. A second launch for a narrower last tile was measured and is slower than the padding.
+    const int64_t gn = (N + 127) / 128;
+    const int TT = (int) ((N + 16*gn - 1) / (16*gn));
+    const int BN = TT*16;
+    // 8 waves (256 rows) per workgroup when the rows allow it: fewer reads of the activations per row
+    const int NW = M % 256 == 0 ? 8 : 4;
+    const int BM = NW*32;
+    const int NT = 32*NW;
+    if (N < min_cols || M % BM != 0 || M <= 0 || K % BK != 0 || K < 256 || M / BM > 65535 || gn > 65535 ||
+        K / BK > INT32_MAX / (BK*2) || src0->nb[1] > INT32_MAX || dst->nb[1] / 4 > INT32_MAX ||
+        src0->nb[0] != ggml_type_size(src0->type) || src0->nb[1] % 2 != 0 || (uintptr_t) src0->data % 2 != 0 ||
+        src1->nb[0] != 4 || src1->nb[1] % 16 != 0 || (uintptr_t) src1->data % 16 != 0 || dst->nb[0] != 4 || dst->nb[1] % 4 != 0) {
+        return false;
+    }
+
+    cudaStream_t stream = ctx.stream();
+
+    static const bool ref = [] { const char * e = getenv("GGML_CUDA_Q8_F16_WMMA_REF"); return e != nullptr && atoi(e) != 0; }();
+    if (ref) {
+        mul_mat_q8_0_ref<<<dim3((unsigned) ((M + 255) / 256), (unsigned) N, 1), 256, 0, stream>>>(
+            (const char *) src0->data, (const float *) src1->data, (float *) dst->data, (int) (K / 32), (int64_t) src0->nb[1],
+            (int64_t) (src1->nb[1] / 4), (int) M, (int64_t) (dst->nb[1] / 4));
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+
+    // converting the activations once for the matmuls that share them (q/k/v, gate/up) was measured: no gain
+    const int64_t n_pad = gn * BN;
+    ggml_cuda_pool_alloc<char> y_f16_pool(ctx.pool(), (size_t) (n_pad * K * 2 + n_pad * sizeof(float)));
+    const char *  y_f16     = y_f16_pool.get();
+    const float * inv_scale = (const float *) (y_f16 + n_pad * K * 2);
+    f32_to_f16_cols<<<dim3((unsigned) n_pad, 1, 1), 256, 0, stream>>>(
+        (const float *) src1->data, (int64_t) (src1->nb[1] / 4), (uint2 *) y_f16, (float *) inv_scale, (int) (K / 4), (int) N);
+    CUDA_CHECK(cudaGetLastError());
+
+    using kernel_t = void (*)(const char *, const char *, const float *, float *, int, int, int, int);
+    static const kernel_t kernels[2][8] = {
+        { mul_mat_q8_0_f16<4, 2, 1>, mul_mat_q8_0_f16<4, 2, 2>, mul_mat_q8_0_f16<4, 2, 3>, mul_mat_q8_0_f16<4, 2, 4>,
+          mul_mat_q8_0_f16<4, 2, 5>, mul_mat_q8_0_f16<4, 2, 6>, mul_mat_q8_0_f16<4, 2, 7>, mul_mat_q8_0_f16<4, 2, 8> },
+        { mul_mat_q8_0_f16<8, 2, 1>, mul_mat_q8_0_f16<8, 2, 2>, mul_mat_q8_0_f16<8, 2, 3>, mul_mat_q8_0_f16<8, 2, 4>,
+          mul_mat_q8_0_f16<8, 2, 5>, mul_mat_q8_0_f16<8, 2, 6>, mul_mat_q8_0_f16<8, 2, 7>, mul_mat_q8_0_f16<8, 2, 8> },
+    };
+    kernels[NW == 8][TT - 1]<<<dim3((unsigned) gn, (unsigned) (M / BM), 1), NT, (size_t) (BM + BN) * STRIDE, stream>>>(
+        (const char *) src0->data, y_f16, inv_scale, (float *) dst->data, (int) (K / BK), (int) src0->nb[1], (int) N,
+        (int) (dst->nb[1] / 4));
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+#else
+    GGML_UNUSED_VARS(ctx, src0, src1, dst);
+    return false;
+#endif
+}
