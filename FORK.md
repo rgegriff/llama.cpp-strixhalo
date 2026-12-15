@@ -4,8 +4,8 @@ This is a personal fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llam
 AMD Strix Halo (Radeon 8060S, `gfx1151`, RDNA 3.5) with the ROCm/HIP backend and unified memory. It is rebased on
 upstream master from time to time. Everything not listed here is upstream's.
 
-Current base: upstream `42db93ea2` (2026-12-10). The previous base was `33aeb17f8` (2026-11-24); see "Rebase onto
-42db93ea2" below for what changed.
+Current base: upstream `0da2b846c` (2026-12-14). The previous base was `42db93ea2` (2026-12-10); see "Rebase onto
+0da2b846c" below for what changed.
 
 **Read this first**
 
@@ -27,8 +27,8 @@ would ask for before accepting each. The standalone prototypes and notes under `
 commit and are not built by CMake.
 
 The Inkling 2 model graph is upstream's. The glue-op fusions
-(short conv, depth mix, loop controller, L2 clip, SiTU, relative-position bias) are upstream's too (`fusion.cu`,
-`inkling2.cu`); the fork only adds a switch to turn them off.
+(short conv, depth mix, loop controller, L2 clip, SiTU, relative-position bias) are upstream's too
+(`inkling2.cu`); the fork only adds a switch to turn them off.
 
 ## Build
 
@@ -48,10 +48,10 @@ All are environment variables read once per process. Unset means the default.
 | variable | default | effect | to disable |
 |---|---|---|---|
 | `GGML_CUDA_INKLING2_FUSION` | on | upstream's Inkling 2 glue-op fusions (`ggml_cuda_try_fuse_inkling2`: short conv + state store, loop controller, depth mix, L2 clip, SiTU, relative-position bias) | `=0` |
-| `GGML_CUDA_MMVQ_Q8_CACHE` | on | consecutive quantized matrix-vector products that read the same activations (the projections of an attention block) quantize them to Q8_1 once; bit-identical | `=0` |
+| `GGML_CUDA_MMVQ_Q8_CACHE` | on | consecutive quantized matrix-vector products that read the same activations (the projections of an attention block) quantize them to Q8_1 once; bit-identical. Upstream's fused `RMS_NORM` x weight writes the Q8_1 rows itself for the products that read it (#34122, `GGML_CUDA_CONVERT_SCRATCH`); this cache serves the products whose activations come from anything else | `=0` |
 | `GGML_CUDA_FATTN_INKLING` | on | one-query decode attention over a q8_0/q4_0 KV cache with the indexed bias, contexts of `GGML_CUDA_FATTN_INKLING_MIN_KV` (65536) keys and more | `=0` |
 | `GGML_CUDA_FATTN_INKLING_SMALL` | on | the same for 2..16 queries (speculative-decoding verify), from `GGML_CUDA_FATTN_INKLING_SMALL_MIN_KV` (32768) keys | `=0` |
-| `GGML_CUDA_FATTN_INKLING_SMALL_SHORT` | off | `1`: the 2..16-query kernel also takes the contexts below `GGML_CUDA_FATTN_INKLING_SMALL_MIN_KV`, from 256 keys up, i.e. the verify batches on the sliding-window layers and on the full-attention layers of a context under 32k tokens. Without it they go to the tile kernel, which converts all of K and V to f16 at every call and reads the copy once per query head. The key split is sized to the context (about 20 chunks of 64..512 keys). Per call with 6 queries in the model: 1.4-1.6x less time on a window layer, 3.2x at 8k keys, 4.2x at 16k; a 6-token batch at 16k depth takes 9 ms less. Not bit-identical to the tile kernel (different arithmetic: f16 WMMA with f32 accumulation instead of f16 accumulation; KL in the commit message). One-query decode and contexts from 32768 keys are unchanged | leave unset |
+| `GGML_CUDA_FATTN_INKLING_SMALL_SHORT` | off | `1`: the 2..16-query kernel also takes the contexts below `GGML_CUDA_FATTN_INKLING_SMALL_MIN_KV`, from 256 keys up, i.e. the verify batches on the sliding-window layers and on the full-attention layers of a context under 32k tokens. Without it they go to upstream's tile kernel, which since #31234 reads the q8_0/q4_0 cache in place (it converted all of K and V to f16 at every call before) and still reads it once per query head. The key split is sized to the context (about 20 chunks of 64..512 keys). Per call with 6 queries in the op benchmark, against that tile kernel: 1.4x less time at 1280 keys, 1.7x at 8k, 1.8-1.9x at 16k and 24k (it was 1.5x, 2.9x and 3.1x against the converting kernel). Not bit-identical to the tile kernel (different arithmetic: f16 WMMA with f32 accumulation instead of f16 accumulation; KL in the commit message). One-query decode and contexts from 32768 keys are unchanged | leave unset |
 | `GGML_CUDA_FATTN_INKLING_PREFILL` | on | WMMA prefill attention with the indexed bias; `GGML_CUDA_FATTN_INKLING_BAND_MAX_KV` (16384) bounds the band bias path | `=0` |
 | `GGML_CUDA_FATTN_INKLING_PREFILL_GRID` | off | `2`: above 4096 keys, the split count with the fewest workgroup passes over the WGPs (bit-identical; -7% per long call at -ub 512, no change at -ub 1024) | leave unset |
 | `GGML_CUDA_INKLING_Q8_DENSE` | off | dense Q8_0 `MUL_MAT` (rows % 128, >= 64 tokens, no fusion) on RDNA 3.5 through a WMMA kernel built like the IQ4_NL MoE one, 1.2-1.45x faster than MMQ on the attention projections; not bit-identical (KL ~0.004-0.005, PPL unchanged). | leave unset |
@@ -183,6 +183,50 @@ cover its Inkling 2 fusions. `test-flash-attn-indexed-bias` compares the indexed
 cache layout (decode, verify and prefill, with `TEST_INDEXED_BIAS_DUMP` / `TEST_INDEXED_BIAS_REPLAY`). `test-rel-pos-fill`
 (CPU only) compares the fork's relative-position index fill with the original loop. `test-suffix-draft` (CPU only) checks
 the suffix drafter.
+
+## Rebase onto 0da2b846c (2026-12-14)
+
+148 upstream commits. Dropped: nothing; upstream has not absorbed a whole fork commit since the last rebase. All 64
+commits are carried, 13 of them adapted.
+
+Upstream now overlaps two of the fork's changes without replacing them:
+
+- #34122 lets the fused `RMS_NORM` x weight write the Q8_1 rows for the matrix-vector products that read it, which is
+  the main case of `GGML_CUDA_MMVQ_Q8_CACHE` (the projections of an attention block). The cache is kept as the second
+  lookup, for products whose activations no fused norm produced.
+- #31234 lets the tile flash-attention kernel read a q8_0/q4_0 cache in place. That is the kernel the 2..16-query
+  batches below 32768 keys take without `GGML_CUDA_FATTN_INKLING_SMALL_SHORT`, so the default path got 1.3-2x faster
+  per call (16384 keys, 6 queries: 1670 -> 990 us in the op benchmark) and the switch gains less than it did (still
+  1.4-1.9x per call, see the table).
+
+Changed, because upstream moved or changed what the fork hooks into:
+
+- #34513 moved the matmul dispatch out of `ggml-cuda.cu` into `mm.cu` and the Inkling 2 fusion matchers out of
+  `fusion.cu` into `inkling2.cu`. The fork's early exits (`GGML_CUDA_INKLING_F32_GEMM`, `GGML_CUDA_BF16_WMMA`,
+  `GGML_CUDA_Q8_F16_WMMA`), the `GGML_CUDA_MMID_ROUTE_STATS` block and the `GGML_CUDA_INKLING2_FUSION` check moved
+  with them.
+- #34725 split `common.cuh`. The Q8_1 cache and the prefill flags cache of the backend context are in
+  `common-context.cuh`; the fork's kernel files include the split headers they use.
+- #33024 lets `MUL_MAT` and `MUL_MAT_ID` write a BF16 result. The fork's matmul kernels write F32 only: the ones in
+  `mm.cu` already checked the result type, the IQ4_NL MoE kernel and `GGML_CUDA_INKLING_Q8_DENSE` in `mmq.cu` now do.
+  The memory-order launch of the MoE weighted reduction is ported to upstream's kernel templated by the result type.
+- #34207 computes the hyper-connection weights inside `dsv4_hc_pre`; the 2-D grid indexing is ported to that kernel.
+- #31234: the tile kernel's K/V row-list variant passes its flag through upstream's quantized tile loads (the variant
+  itself is still taken for an f16 cache only).
+- test-backend-ops: the fork's cases sit next to upstream's new ones; no case removed.
+
+No behaviour of a fork switch changed. Outputs: Nanbeige4.3-3B Q8_0 reproduces the logits of the previous base with
+`GGML_CUDA_Q8_F16_WMMA` on and off (mean KLD 0, the resolution of the logit file; wikitext 100 x 512 and code
+8 x 4096). Inkling 2 Mini IQ4_NL (q8_0 cache, wikitext 100 x 512, `GGML_CUDA_INKLING_F32_GEMM=2
+GGML_CUDA_INKLING_Q8_DENSE=1 GGML_CUDA_FATTN_INKLING_SMALL_SHORT=1`) moves by a mean KLD of 0.0004 with the same
+perplexity (7.0992 against 7.0997), where a 256-token ubatch on either build moves it by 0.0023; with 256-token
+ubatches the two builds give the same logits. Op benchmark of the matmul, `MUL_MAT_ID`, hyper-connection, `GET_ROWS`
+and depthwise conv cases (496 cases, two interleaved rounds): geometric mean of the time 0.99 of the previous base.
+
+Known and unchanged: `test-backend-ops -o SHORT_CONV` with `GGML_CUDA_INKLING2_FUSION=0` aborts in upstream's
+`ssm-conv.cu` ("Only support kernel sizes 2, 3, 4, 5, 7, 9, 15"): the test has conv widths that only the fused kernel
+implements. `-o FLASH_ATTN_EXT -p n_cells=` with `GGML_CUDA_FATTN_ROWS_WMMA=0` reports 0/0, because that mode declares
+the row lists unsupported.
 
 ## Rebase onto 42db93ea2 (2026-12-10)
 
