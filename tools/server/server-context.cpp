@@ -4067,6 +4067,18 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
+        // LLAMA_SERVER_SPEC_MAX_SLOTS=<n> (default 0: no limit): while more than n slots generate, no slot starts a new
+        // draft. A batch of several slots already amortizes the pass over the target, and with a target whose cost grows
+        // with the tokens of the batch (MoE experts) the rejected draft tokens of every slot then cost more than the
+        // accepted ones save.
+        static const int spec_max_slots = [] { const char * e = getenv("LLAMA_SERVER_SPEC_MAX_SLOTS"); return e ? atoi(e) : 0; }();
+        int n_slots_generating = 0;
+        if (spec && spec_max_slots > 0) {
+            iterate(slots, [&](server_slot & slot) {
+                n_slots_generating += slot.state == SLOT_STATE_GENERATING;
+            });
+        }
+
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
@@ -4092,7 +4104,8 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                const bool spec_paused = spec_max_slots > 0 && n_slots_generating > spec_max_slots && slot.spec_draft.empty();
+                const int n_draft_max = spec_paused ? 0 : slot.get_n_draft_max();
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
