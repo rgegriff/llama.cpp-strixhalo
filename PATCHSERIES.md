@@ -1,6 +1,6 @@
 # Patch series of this fork
 
-Base: upstream `42db93ea2`. The fork is 60 commits in 19 series (0-18), ordered so that the generic, low-risk changes come
+Base: upstream `42db93ea2`. The fork is 64 commits in 20 series (0-19), ordered so that the generic, low-risk changes come
 first and each feature series can be dropped or replaced on its own when upstream absorbs it. Titles follow
 upstream's `<module> : <title>` / `CUDA: ...` / `HIP: ...` style. FORK.md has the full table of runtime switches.
 
@@ -37,6 +37,7 @@ How to use this when upstream moves:
 | 16 | get_rows for many short rows | 2 | - |
 | 17 | kernel-research: Inkling 2 DSpark notes, docs | 2 | 13 (same directory); the docs commit touches FORK.md and this file |
 | 18 | LoRA adapters: cheaper deltas, merged copies, server switches | 8 | - (added on top on 2026-12-12; the docs commit touches FORK.md and this file) |
+| 19 | dense Q8_0 prompt matmuls on the fp16 WMMA (RDNA 3.5) | 4 | - (added on top on 2026-12-14; the docs commit touches FORK.md and this file; `fusion.cu` gains one matcher in front of the others) |
 
 ## 0. Upstream backport
 
@@ -427,3 +428,38 @@ merged copies duplicate what `llama-export-lora` does offline; upstream would wa
 (`llama_adapter_lora_merge`) with the memory cost reported, and the stochastic Q8_0 rounding would need a case of its
 own. The `--lora-init-without-apply` fix is a plain bug fix for upstream. `LLAMA_SERVER_LORA_KEEP_CACHE` is an
 experiment switch and stays out of tree.
+
+## 19. Dense Q8_0 prompt matmuls on the fp16 WMMA
+
+Added on top on 2026-12-14.
+
+- `tests : test-backend-ops: MUL_MAT cases at Nanbeige4.3-3B shapes`
+- `HIP: mmq: dense Q8_0 matmul through the fp16 WMMA on RDNA3.5 (GGML_CUDA_Q8_F16_WMMA, default off)`
+- `HIP: mmq: fp16 WMMA matmul: residual add and SwiGLU in the store (GGML_CUDA_Q8_F16_WMMA_FUSE, default on)`
+- `docs : Nanbeige4.3-3B prompt batches: notes, FORK.md and PATCHSERIES.md for series 19`
+
+Prompt batches of a dense Q8_0 model: MMQ runs their matmuls at 11-13 TFLOPS on gfx1151 with 8-bit activations. The new
+path (`mmq-f16-wmma.cu`) rounds the activations to fp16 once per call, stages the q8_0 weights as fp16 with their block
+scale and accumulates in f32 on the fp16 WMMA, 256 rows x up to 128 columns per workgroup (17-20 TFLOPS). The second
+commit lets that kernel write the residual add or the SwiGLU that follows the matmul (one matcher in `fusion.cu`, taken
+before the other fusions and only when the matmul path takes the call).
+
+Nanbeige4.3-3B Q8_0, llama-bench, two interleaved rounds: pp331 725 / 670 -> 998 / 1004 t/s, pp512 838 -> 1171 / 1148,
+pp2048 764 / 765 -> 1002 / 1005, tg128 28.4 in every run (the path needs 48 columns). Through llama-server with
+classification-shaped requests (~331 prompt tokens, one output token): 660 -> 920-935 t/s with one slot.
+
+Logits: not bit-identical to MMQ. Against the same matmuls with f32 activations (`GGML_CUDA_Q8_F16_WMMA_REF=1`) the mean
+KLD is 0.0008 on wikitext (8 x 512) and 0.0001 on code (1 x 4096) where MMQ has 0.0037 and 0.0095; against the MMQ build
+it is 0.0067 / 0.022, which is MMQ's own activation noise. The fused store does not change the logits. With the switch
+unset the logits of the base build are reproduced (mean KLD 0, the resolution of the logit file).
+
+Tests: `test-backend-ops -o MUL_MAT` (2941 cases with the switch on and off, the Nanbeige shapes among them),
+`-o FFN_BLOCK` (the fused chains, switch on, off and with `GGML_CUDA_Q8_F16_WMMA_FUSE=0`). Notes with the profile, the
+ablations and what did not pay: `kernel-research/nanbeige-prefill/NOTES.md`.
+
+Upstreamability gaps: a generic idea (fp16 activations instead of Q8_1 for prompt batches of Q8_0 weights) with an
+RDNA 3.5-only kernel. Upstream would want it inside the MMQ configuration (a per-architecture choice of the activation
+format, as Blackwell's FP4 path has), other weight types, numbers on RDNA 3.0/4 and NVIDIA, the reference kernel as a
+test rather than a switch, and the epilogues expressed through the existing `ggml_cuda_mm_fusion_args` instead of a
+second matcher. It overlaps `GGML_CUDA_INKLING_Q8_DENSE` (series 7), which it beats on every shape measured from 48
+columns; one of the two should go.
