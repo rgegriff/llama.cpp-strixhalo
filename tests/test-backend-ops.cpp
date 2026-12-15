@@ -15146,6 +15146,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2304, n, 3072, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  384, n, 2304, {1, 1}, {1, 1}));
     }
+    // Nanbeige4.3-3B (hidden 3072, ffn 10752, 48 heads over 8 K/V heads) q8_0 prompt matmuls: attn_q, attn_k/v, attn_output,
+    // ffn_gate/up, ffn_down; a full batch, a ragged one and fewer columns than a column tile
+    for (int n : { 512, 331, 40 }) {
+        for (auto mk : std::vector<std::pair<int, int>>{ {6144, 3072}, {1024, 3072}, {3072, 6144}, {10752, 3072}, {3072, 10752} }) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
+        }
+    }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
     // Qwen4-35B-A3B prompt batches: the small f32 and bf16 matmuls (beta/alpha, shared expert gate, MoE router, PLE),
@@ -18013,6 +18020,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q5_1, GGML_TYPE_IQ4_NL, {0, 2, 1, 3}, false));
     }
 
+    // Nanbeige4.3-3B q8_0 prompt matmuls: attn_q, attn_k/v, attn_output, ffn_gate/up, ffn_down
+    // ffn_gate with few columns: where the fp16 WMMA path takes over from MMQ, and its narrower last column tile
+    for (int n : { 32, 48, 64, 96, 128, 192 }) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 10752, n, 3072, {1, 1}, {1, 1}));
+    }
+    for (int n : { 331, 512, 2048 }) {
+        for (auto mk : std::vector<std::pair<int, int>>{ {6144, 3072}, {1024, 3072}, {3072, 6144}, {10752, 3072}, {3072, 10752} }) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
+        }
+    }
     // Inkling 2 Mini dense q8_0 prefill matmuls: attn_q/gate, attn_output, attn_k/v, attn_rel, attn_sink_proj
     for (int n : { 512, 1024 }) {
         for (auto mk : std::vector<std::pair<int, int>>{ {3072, 2304}, {2304, 3072}, {1024, 2304}, {384, 2304}, {24, 2304} }) {
