@@ -1,6 +1,6 @@
 # Patch series of this fork
 
-Base: upstream `0da2b846c`. The fork is 71 commits in 21 series (0-20) plus one docs commit per rebase, ordered so that the generic, low-risk changes come
+Base: upstream `0da2b846c`. The fork is 72 commits in 21 series (0-20) plus one docs commit per rebase, ordered so that the generic, low-risk changes come
 first and each feature series can be dropped or replaced on its own when upstream absorbs it. Titles follow
 upstream's `<module> : <title>` / `CUDA: ...` / `HIP: ...` style. FORK.md has the full table of runtime switches.
 
@@ -38,7 +38,7 @@ How to use this when upstream moves:
 | 17 | kernel-research: Inkling 2 DSpark notes, docs | 2 | 13 (same directory); the docs commit touches FORK.md and this file |
 | 18 | LoRA adapters: cheaper deltas, merged copies, server switches | 8 | - (added on top on 2026-12-12; the docs commit touches FORK.md and this file) |
 | 19 | dense Q8_0 prompt matmuls on the fp16 WMMA (RDNA 3.5) | 4 | - (added on top on 2026-12-14; the docs commit touches FORK.md and this file; `fusion.cu` gains one matcher in front of the others) |
-| 20 | MiniCPM5-15B-A2.5B: router and expert-sum fusions, GQA attention, expert matmuls on the fp16 WMMA | 7 | 19 (the expert kernel is in `mmq-f16-wmma.cu` and uses its staging); added on top on 2026-12-15, after the rebase docs commit; its docs commit touches FORK.md and this file |
+| 20 | MiniCPM5-15B-A2.5B: router and expert-sum fusions, GQA attention, expert matmuls on the fp16 WMMA | 8 | 19 (the expert kernel is in `mmq-f16-wmma.cu` and uses its staging); added on top on 2026-12-15, after the rebase docs commit; its docs commit touches FORK.md and this file |
 
 ## 0. Upstream backport
 
@@ -482,6 +482,7 @@ Added on top on 2026-12-15 (after the docs commit of the rebase onto 0da2b846c).
 - `HIP: mmq: Q8_0 MUL_MAT_ID through the fp16 WMMA on RDNA3.5 (GGML_CUDA_Q8_F16_WMMA_ID, default off)`
 - `server : no new drafts while several slots generate (LLAMA_SERVER_SPEC_MAX_SLOTS, default off)`
 - `docs : MiniCPM5-15B-A2.5B: notes, FORK.md and PATCHSERIES.md for series 20`
+- `CUDA: topk-moe, MoE reduce: 160 experts and up to 32 used experts on by default` (added after the docs commit)
 
 A MoE model with 160 experts of 512, 16 used per token, and 32 query heads over 2 K/V heads. Two of upstream's
 fusions stop just short of it: the fused router top-k has no instance for 160 experts and the fused weighted sum of
@@ -514,6 +515,17 @@ switches and Nanbeige4.3-3B Q8_0 with `GGML_CUDA_Q8_F16_WMMA=1`.
 Tests: `test-backend-ops -o TOPK_MOE` (697), `-o MOE_REDUCE` (14), `-o MUL_MAT_ID` (1603), `-o FLASH_ATTN_EXT` (4796, also
 with `FA_CAUSAL_MASK=1` and a forced split count), `-o MUL_MAT` (2960) and `-o FFN_BLOCK` (7), each with its switch on
 and off. Notes with the profile, the floors and what did not pay: `kernel-research/minicpm5/NOTES.md`.
+
+The last commit makes the two fusions the default: `GGML_CUDA_TOPK_MOE_160` and `GGML_CUDA_MOE_REDUCE_WIDE` are on
+unless set to `0`, like the fork's other default-on switches. Only graphs with 160 experts, or with 16 to 32 used
+experts, change path: the other expert counts and the sums of 2 to 15 experts were fused before and are not touched.
+MiniCPM5-15B-A2.5B Q8_0 in the default environment against the default of the commit before: mean KLD 0.0040
+(wikitext 100 x 512, same top token 96.8%) and 0.0036 (code 8 x 4096, 97.8%), where the 256-token ubatch floor is
+0.0040 / 0.0042 (96.8% / 97.6%); the logits are those of the commit before with both switches at `1` (mean KLD 0,
+maximum 6e-5, the resolution of the logit file), and with both at `0` those of its default (mean KLD 0, maximum 6e-5).
+Tests: the full `test-backend-ops` run in the default environment (24096), `-o TOPK_MOE` (697) and `-o MOE_REDUCE` (14)
+with the switches unset and at `0`; with `GGML_CUDA_OP_STATS=1` the 160-expert router case is 1 fused dispatch by
+default and 8 ops at `0`.
 
 Upstreamability gaps: the 160-expert instance and the `_ext` call in the reduction matcher are two-line changes for
 upstream as they are (without the switches; upstream accepts the fused kernels' arithmetic for every other expert

@@ -51,6 +51,9 @@ dispatches per layer.
 | dense Q8_0 matmuls on the fp16 WMMA (series 19) | `GGML_CUDA_Q8_F16_WMMA=1` | q and gate 1.03 -> 0.56-0.60 ms |
 | expert gate and up matmuls on the fp16 WMMA | `GGML_CUDA_Q8_F16_WMMA_ID=1` | op benchmark, uniform routing: 2.07 -> 1.93 ms at 512 tokens, 3.2 -> 2.0-2.6 ms at 1024, 5.7-5.9 -> 3.4-4.8 ms at 2048 |
 
+The first two are on by default since the commit that follows this series (`=0` turns them off); the tables below
+were measured while they were opt-in, so "no switch" there means both at `0`.
+
 The first two are upstream's fusions, extended: `topk_moe_cuda` gets an instance for 160 experts, and the matcher
 of the weighted reduction hands its node list to `ggml_can_fuse_subgraph_ext`, which has no limit of 31 nodes. With
 both on, a decoded token is 532 dispatches instead of 775.
