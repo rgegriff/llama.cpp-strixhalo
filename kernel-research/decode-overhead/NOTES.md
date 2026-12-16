@@ -125,6 +125,8 @@ quantized it six times.
    when an evaluation starts and whenever a computed node (any node of a fused chain) overlaps the source range, so
    an in-place rewrite of the activations is seen (`test-backend-ops -o MUL_MAT_VEC_SHARED`). The buffer is fixed
    (256 KiB, larger inputs are not cached) because captured graphs keep its address. 706 -> ~470 kernels.
+   Removed on 2026-12-16: upstream's fused norm now writes the Q8_1 rows itself (#34122) and the cache saved no
+   launch on top of that on this model.
 2. **SiTU without a per-expert scale** (`GGML_CUDA_INKLING2_SITU_PLAIN`, default on). The SiTU fusion needed the
    `MUL` by the expert scale in front of the chain; Inkling 2 Mini has no such scale, so its chain
    (`SCALE TANH SCALE SIGMOID MUL VIEW SCALE TANH SCALE MUL`) ran as 8 kernels per visit. Now 1.

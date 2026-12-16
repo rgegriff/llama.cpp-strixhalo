@@ -1,6 +1,6 @@
 # Patch series of this fork
 
-Base: upstream `0da2b846c`. The fork is 72 commits in 21 series (0-20) plus one docs commit per rebase, ordered so that the generic, low-risk changes come
+Base: upstream `0da2b846c`. The fork is 74 commits in 22 series (0-21) plus one docs commit per rebase, ordered so that the generic, low-risk changes come
 first and each feature series can be dropped or replaced on its own when upstream absorbs it. Titles follow
 upstream's `<module> : <title>` / `CUDA: ...` / `HIP: ...` style. FORK.md has the full table of runtime switches.
 
@@ -38,6 +38,7 @@ How to use this when upstream moves:
 | 17 | kernel-research: Inkling 2 DSpark notes, docs | 2 | 13 (same directory); the docs commit touches FORK.md and this file |
 | 18 | LoRA adapters: cheaper deltas, merged copies, server switches | 8 | - (added on top on 2026-12-12; the docs commit touches FORK.md and this file) |
 | 19 | dense Q8_0 prompt matmuls on the fp16 WMMA (RDNA 3.5) | 4 | - (added on top on 2026-12-14; the docs commit touches FORK.md and this file; `fusion.cu` gains one matcher in front of the others) |
+| 21 | housekeeping: removal of the Q8_1 activation cache, docs | 2 | 3 (reverts its third commit; at the next rebase drop both instead of carrying them) |
 | 20 | MiniCPM5-15B-A2.5B: router and expert-sum fusions, GQA attention, expert matmuls on the fp16 WMMA | 8 | 19 (the expert kernel is in `mmq-f16-wmma.cu` and uses its staging); added on top on 2026-12-15, after the rebase docs commit; its docs commit touches FORK.md and this file |
 
 ## 0. Upstream backport
@@ -85,7 +86,7 @@ statistics sit in `ggml_cuda_mul_mat_id`, which upstream moved to `mm.cu` (#3451
 
 - `HIP: mmq: 16-column tiles for MUL_MAT_ID on RDNA3.5` (no switch)
 - `HIP: mmvq: Q8_0 MUL_MAT_ID on MMQ from 4 tokens on RDNA3.5` (`GGML_CUDA_MMID_Q8_MMQ_MIN`, default 4)
-- `CUDA: mmvq: quantize activations shared by consecutive products once` (`GGML_CUDA_MMVQ_Q8_CACHE`, default on)
+- `CUDA: mmvq: quantize activations shared by consecutive products once` (`GGML_CUDA_MMVQ_Q8_CACHE`; removed again by series 21)
 - `HIP: fattn-vec: keep the null check of the mask pointer with an indexed bias` (no switch)
 
 Tests: `-o MUL_MAT_ID`, `-o MUL_MAT_VEC_SHARED`, `perf -o FLASH_ATTN_EXT` with `FA_PERF_INDEXED_BIAS=1` (see the
@@ -97,7 +98,8 @@ and the J=16 choice a config entry, each with numbers on more than gfx1151 (RDNA
 every backend context and the graph loop; upstream would ask for NVIDIA numbers, a review of the invalidation rules
 (stream, views, fused chains) and no switch. Since #34122 upstream's fused `RMS_NORM` x weight writes the Q8_1 rows
 for the products that read it (a scratch tensor reserved in `graph_optimize`), which is the cache's main case done
-without a quantization kernel at all; the cache is now only asked when that lookup misses. What it still
+without a quantization kernel at all; the cache was then only asked when that lookup missed, and it was removed on
+2026-12-16 (series 21) when it turned out to save nothing measurable on top. What it still
 saves on top of that is the first thing to measure before keeping it. The mask-pointer
 line is a compiler workaround and needs the ISA evidence in the PR.
 
@@ -534,6 +536,26 @@ tile as a configuration of `fattn-mma-f16.cuh` (more query columns per K/V pass 
 caches, sinks and the other head sizes. The expert kernel shares the gaps of series 19. The server switch is a
 policy that upstream would rather derive from measured acceptance than from a slot count.
 
+## 21. Housekeeping (2026-12-16)
+
+- `CUDA: mmvq: remove the Q8_1 activation cache (GGML_CUDA_MMVQ_Q8_CACHE)`
+- `docs : housekeeping: Q8_1 cache removed, Qwen4 rebase check, FORK.md and PATCHSERIES.md`
+
+The first commit is the reverse of the third commit of series 3 as it stood after the rebase (`common-context.cuh`,
+`ggml-cuda.cu`, `mmvq.cu`; `mmvq.cu` has upstream's text again at that place). At the next rebase drop that commit and
+this one together. Inkling 2 Mini IQ4_NL (q8_0 cache, the server's switches), a decoded token: 1980 dispatches and 1.08 kernels per `MUL_MAT` with the cache on and off (2508 and 1.06 with a LoRA adapter on the attention), llama-bench tg128 over three interleaved rounds 36.06 / 36.14 / 35.93 t/s with it and 36.10 / 36.16 / 36.29 without, 32.35 / 32.99 / 33.05 against 31.75 / 33.02 / 33.02 at 16384 tokens of depth; llama-server with the DSpark draft, the same four prompts: the same tokens and accepted drafts, 31.8 against 31.4 t/s in the round without a cold start. Nanbeige4.3-3B Q8_0: 534 dispatches and 1.01 kernels per `MUL_MAT` either way. Qwen4-35B-A3B Q4_K_M is the one model measured where the cache still saved launches (1.46 against 1.51 kernels per `MUL_MAT`, 22 per token): tg128 41.62 / 41.24 t/s with it, 41.41 / 41.05 without and 41.27 / 41.40 on the tree without the cache code, at most 0.5% and inside the spread of the rounds. MiniCPM5-15B-A2.5B Q8_0: 532 dispatches and 1.01 kernels per `MUL_MAT` either way.
+Tests: `test-backend-ops -o MUL_MAT_VEC_SHARED` 12/12, `-o MUL_MAT` 2960/2960 (also with the Inkling server's switches),
+`-o MUL_MAT_ID` 1603/1603 on the tree without the cache.
+
+Looked at and kept: `GGML_CUDA_INKLING_Q8_DENSE` (series 7). `GGML_CUDA_Q8_F16_WMMA` (series 19) beats it on dense Q8_0
+models, but the Inkling 2 Mini server sets it and it is worth 3.5-4.5% of prompt throughput there (pp2048 at `-ub 1024`,
+two interleaved rounds: 858, 859 -> 891, 890 t/s; 765, 766 -> 792, 802 at 16384 tokens of depth; with
+`GGML_CUDA_Q8_F16_WMMA=1` instead 875, 889 and 747, 797, the first of each pair from a round whose control was 5% low).
+It can go once that server runs the fp16 WMMA switch instead, which changes its logits and needs its own KLD check.
+
+The Qwen4-35B-A3B check that the rebase left open is in FORK.md ("Housekeeping"): logits reproduced, speed within the
+spread of the rounds.
+
 ## Rebase onto 0da2b846c (2026-12-14)
 
 All 20 series are carried; none is dropped and the order is unchanged. What moved under them:
@@ -590,4 +612,4 @@ Verification (logs are kept outside the repository):
   3137-3198 without. The mask-pointer check of FORK.md (32768 keys, one query, q8_0): 657-682 us with the bias,
   682 without.
 - Not measured at this rebase: llama-bench of Inkling 2 Mini and Qwen4-35B-A3B, and the Qwen4 logits (the machine
-  had no room for them next to the models it was serving).
+  had no room for them next to the models it was serving). Done on 2026-12-16 with the Q4_K_M file, see section 21.

@@ -48,13 +48,12 @@ All are environment variables read once per process. Unset means the default.
 | variable | default | effect | to disable |
 |---|---|---|---|
 | `GGML_CUDA_INKLING2_FUSION` | on | upstream's Inkling 2 glue-op fusions (`ggml_cuda_try_fuse_inkling2`: short conv + state store, loop controller, depth mix, L2 clip, SiTU, relative-position bias) | `=0` |
-| `GGML_CUDA_MMVQ_Q8_CACHE` | on | consecutive quantized matrix-vector products that read the same activations (the projections of an attention block) quantize them to Q8_1 once; bit-identical. Upstream's fused `RMS_NORM` x weight writes the Q8_1 rows itself for the products that read it (#34122, `GGML_CUDA_CONVERT_SCRATCH`); this cache serves the products whose activations come from anything else | `=0` |
 | `GGML_CUDA_FATTN_INKLING` | on | one-query decode attention over a q8_0/q4_0 KV cache with the indexed bias, contexts of `GGML_CUDA_FATTN_INKLING_MIN_KV` (65536) keys and more | `=0` |
 | `GGML_CUDA_FATTN_INKLING_SMALL` | on | the same for 2..16 queries (speculative-decoding verify), from `GGML_CUDA_FATTN_INKLING_SMALL_MIN_KV` (32768) keys | `=0` |
 | `GGML_CUDA_FATTN_INKLING_SMALL_SHORT` | off | `1`: the 2..16-query kernel also takes the contexts below `GGML_CUDA_FATTN_INKLING_SMALL_MIN_KV`, from 256 keys up, i.e. the verify batches on the sliding-window layers and on the full-attention layers of a context under 32k tokens. Without it they go to upstream's tile kernel, which since #31234 reads the q8_0/q4_0 cache in place (it converted all of K and V to f16 at every call before) and still reads it once per query head. The key split is sized to the context (about 20 chunks of 64..512 keys). Per call with 6 queries in the op benchmark, against that tile kernel: 1.4x less time at 1280 keys, 1.7x at 8k, 1.8-1.9x at 16k and 24k (it was 1.5x, 2.9x and 3.1x against the converting kernel). Not bit-identical to the tile kernel (different arithmetic: f16 WMMA with f32 accumulation instead of f16 accumulation; KL in the commit message). One-query decode and contexts from 32768 keys are unchanged | leave unset |
 | `GGML_CUDA_FATTN_INKLING_PREFILL` | on | WMMA prefill attention with the indexed bias; `GGML_CUDA_FATTN_INKLING_BAND_MAX_KV` (16384) bounds the band bias path | `=0` |
 | `GGML_CUDA_FATTN_INKLING_PREFILL_GRID` | off | `2`: above 4096 keys, the split count with the fewest workgroup passes over the WGPs (bit-identical; -7% per long call at -ub 512, no change at -ub 1024) | leave unset |
-| `GGML_CUDA_INKLING_Q8_DENSE` | off | dense Q8_0 `MUL_MAT` (rows % 128, >= 64 tokens, no fusion) on RDNA 3.5 through a WMMA kernel built like the IQ4_NL MoE one, 1.2-1.45x faster than MMQ on the attention projections; not bit-identical (KL ~0.004-0.005, PPL unchanged). | leave unset |
+| `GGML_CUDA_INKLING_Q8_DENSE` | off | dense Q8_0 `MUL_MAT` (rows % 128, >= 64 tokens, no fusion) on RDNA 3.5 through a WMMA kernel built like the IQ4_NL MoE one, 1.2-1.45x faster than MMQ on the attention projections; not bit-identical (KL ~0.004-0.005, PPL unchanged). Inkling 2 Mini IQ4_NL, `-ub 1024`, 2026-12-16: pp2048 858 -> 890 t/s, 765 -> 792-802 at 16384 tokens of depth. `GGML_CUDA_Q8_F16_WMMA=1` takes the same matmuls first when both are set; on this model it is level with this switch in a clean round (889 / 797) and it is the faster one where every dense matmul is Q8_0 (Nanbeige4.3-3B, MiniCPM5: this switch is slower than MMQ there). | leave unset |
 | `GGML_CUDA_INKLING_F32_GEMM` | off | `2` (any non-zero value): the f32 x f32 matmuls of 32..4096 tokens (Inkling 2 loop controllers) run as an LDS-tiled fp32 kernel, 2-2.6x faster, MoE router excluded (KL ~0.0008) | leave unset |
 | `GGML_CUDA_FATTN_INKLING_PREFILL_V3` | off | prefill attention over whole 128-query tiles and a q8_0 cache: the f16 copy of K/V that every call makes is written head-major instead of in the cache's `[pos][head]` order, and the 128-query kernel (`fp_attn2`) reads that. `1`: K and V as `[head][pos][128]`; `2`: V as the kernel's transposed 64-key tiles, so the kernel copies them instead of transposing them once per query tile. A workgroup reads one head, so its K/V loads become contiguous (they used 256 B of every 2048 B). Same values and the same arithmetic in the same order, bit-identical output; 10-15% less kernel time at 131072 keys in the standalone harness on an otherwise idle GPU, a few % when the GPU is power-limited | leave unset |
 | `GGML_CUDA_FATTN_INKLING_PREFILL_FLAGS_CACHE` | off | `1`: the prefill attention kernels' per-tile flags (a scan of the mask and relative-position index tensors, ~4 ms at 131072 keys x 1024 queries) are computed once per graph evaluation and shared by the attention layers that read the same two tensors, instead of once per layer. Bit-identical. The buffers belong to the backend context and are never moved, entries are dropped at the start of every evaluation that dispatches ops and when a node writes into either tensor; a captured graph holds the scan in front of its users and replays it | leave unset |
@@ -122,6 +121,8 @@ Removed on 2026-12-10 as experiments that did not pay: `GGML_CUDA_FATTN_INKLING_
 `_SPLITS` forcing knobs, `GGML_CUDA_FATTN_INKLING_PREFILL_Q8`, `LLAMA_INKLING_KV_ROT`, `GGML_CUDA_MMQ_J_MAX` and
 the router mode `GGML_CUDA_INKLING_F32_GEMM=1` (any non-zero value now means `2`). Setting the others, or the three
 switches above, does nothing. `GGML_CUDA_FATTN_VEC_GQA` is now off by default.
+
+Removed on 2026-12-16: `GGML_CUDA_MMVQ_Q8_CACHE` (the fork's Q8_1 activation cache; upstream's #34122 covers what it saved, see "Housekeeping" below). Setting it does nothing.
 
 ## Qwen4-35B-A3B prompt batches
 
@@ -202,13 +203,28 @@ its 16-expert sum (fused by default; `GGML_CUDA_TOPK_MOE_160=0` and `GGML_CUDA_M
 gate/up/SwiGLU/down/add chain that the same switch fuses.
 `-o SSM_CONV_STATE` has the prompt-batch cases of the fused conv state, `-o MUL_MAT` (with `GGML_CUDA_BF16_WMMA=2`) the
 Qwen4 hyper-connection shapes, `-o CONV_2D_DW` the PLE conv with a bf16 kernel.
-`test-backend-ops -o FLASH_ATTN_EXT`, `-o MUL_MAT_ID` and `-o MUL_MAT_VEC_SHARED` compare each added path against the
-CPU backend; the 24/8-head `FLASH_ATTN_EXT` indexed-bias cases (kv 65536 / 32768 / 4096) reach the dedicated decode,
+`test-backend-ops -o FLASH_ATTN_EXT` and `-o MUL_MAT_ID` compare each added path against the
+CPU backend (`-o MUL_MAT_VEC_SHARED`, written for the removed Q8_1 cache, now covers upstream's shared quantization); the 24/8-head `FLASH_ATTN_EXT` indexed-bias cases (kv 65536 / 32768 / 4096) reach the dedicated decode,
 small-batch and prefill kernels. Upstream's `SITU`, `L2_CLIP`, `REL_BIAS`, `SHORT_CONV`, `DEPTH_MIX` and `LOOP_CTRL` cases
 cover its Inkling 2 fusions. `test-flash-attn-indexed-bias` compares the indexed bias against the CPU backend on the Inkling 2 shapes in the
 cache layout (decode, verify and prefill, with `TEST_INDEXED_BIAS_DUMP` / `TEST_INDEXED_BIAS_REPLAY`). `test-rel-pos-fill`
 (CPU only) compares the fork's relative-position index fill with the original loop. `test-suffix-draft` (CPU only) checks
 the suffix drafter.
+
+## Housekeeping (2026-12-16)
+
+Measured on the rebased tree (`ca9b9bcc6`), on a GPU shared with an idle server:
+
+- Rebase check that was still owed, Qwen4-35B-A3B Q4_K_M (the Q8_0 file did not fit next to the models being served):
+  the logits of the previous base are reproduced (code 8 x 4096: mean KLD 0.000000, maximum 6e-5, same top token
+  100%; a 256-token ubatch on either build: 0.0082, and the two builds agree with each other there too). llama-bench,
+  two interleaved rounds, before -> after: pp512 972, 1066 -> 1053, 932 t/s; tg128 41.5, 41.5 -> 40.9, 39.4; at 32768
+  tokens of depth pp512 766, 754 -> 800, 799 and tg128 37.9, 35.9 -> 37.8, 37.5. Three more rounds of tg128
+  alone: 35.4, 41.4, 41.7 before and 39.2, 41.6, 41.2 after (the first round was disturbed on both builds): decode is unchanged.
+- `GGML_CUDA_MMVQ_Q8_CACHE` is removed (the Q8_1 activation cache of series 3). Since #34122 upstream's fused `RMS_NORM` x weight writes the Q8_1 rows for the products that read it, and on top of that the cache no longer saves anything that can be measured. Inkling 2 Mini IQ4_NL (q8_0 cache, the server's switches), a decoded token: 1980 dispatches and 1.08 kernels per `MUL_MAT` with the cache on and off (2508 and 1.06 with a LoRA adapter on the attention), llama-bench tg128 over three interleaved rounds 36.06 / 36.14 / 35.93 t/s with it and 36.10 / 36.16 / 36.29 without, 32.35 / 32.99 / 33.05 against 31.75 / 33.02 / 33.02 at 16384 tokens of depth; llama-server with the DSpark draft, the same four prompts: the same tokens and accepted drafts, 31.8 against 31.4 t/s in the round without a cold start. Nanbeige4.3-3B Q8_0: 534 dispatches and 1.01 kernels per `MUL_MAT` either way. Qwen4-35B-A3B Q4_K_M is the one model measured where the cache still saved launches (1.46 against 1.51 kernels per `MUL_MAT`, 22 per token): tg128 41.62 / 41.24 t/s with it, 41.41 / 41.05 without and 41.27 / 41.40 on the tree without the cache code, at most 0.5% and inside the spread of the rounds. MiniCPM5-15B-A2.5B Q8_0: 532 dispatches and 1.01 kernels per `MUL_MAT` either way.
+- `GGML_CUDA_INKLING_Q8_DENSE` is kept: the Inkling 2 Mini server sets it and it still pays there (prompt batches
+  +3.5-4.5%, table above; tg64 unchanged at 36.0 / 35.9 t/s), although `GGML_CUDA_Q8_F16_WMMA` beats it on the models
+  made of dense Q8_0 matmuls.
 
 ## Rebase onto 0da2b846c (2026-12-14)
 
@@ -218,8 +234,8 @@ commits are carried, 13 of them adapted.
 Upstream now overlaps two of the fork's changes without replacing them:
 
 - #34122 lets the fused `RMS_NORM` x weight write the Q8_1 rows for the matrix-vector products that read it, which is
-  the main case of `GGML_CUDA_MMVQ_Q8_CACHE` (the projections of an attention block). The cache is kept as the second
-  lookup, for products whose activations no fused norm produced.
+  the main case of `GGML_CUDA_MMVQ_Q8_CACHE` (the projections of an attention block). The cache was kept as the second
+  lookup, for products whose activations no fused norm produced, until 2026-12-16 (removed, see "Housekeeping").
 - #31234 lets the tile flash-attention kernel read a q8_0/q4_0 cache in place. That is the kernel the 2..16-query
   batches below 32768 keys take without `GGML_CUDA_FATTN_INKLING_SMALL_SHORT`, so the default path got 1.3-2x faster
   per call (16384 keys, 6 queries: 1670 -> 990 us in the op benchmark) and the switch gains less than it did (still
