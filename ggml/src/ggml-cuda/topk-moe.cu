@@ -508,10 +508,11 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
         return false;
     }
 
-    // 160 experts (MiniCPM5-15B-A2.5B): GGML_CUDA_TOPK_MOE_160=1, default off. The fused kernel multiplies by the
-    // reciprocal of the weight sum where the separate ops divide, so the weights can differ in the last bit.
+    // 160 experts (MiniCPM5-15B-A2.5B): on by default, GGML_CUDA_TOPK_MOE_160=0 leaves them to the separate ops. The
+    // fused kernel multiplies by the reciprocal of the weight sum where the separate ops divide, so the weights can
+    // differ in the last bit.
     if (n_expert == 160) {
-        static const bool enabled = [] { const char * e = getenv("GGML_CUDA_TOPK_MOE_160"); return e != nullptr && atoi(e) != 0; }();
+        static const bool enabled = [] { const char * e = getenv("GGML_CUDA_TOPK_MOE_160"); return e == nullptr || atoi(e) != 0; }();
         if (!enabled) {
             return false;
         }

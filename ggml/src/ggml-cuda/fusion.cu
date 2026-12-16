@@ -893,8 +893,8 @@ bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
 }
 
 // The long form spans 2*k + 1 nodes. ggml_can_fuse_subgraph() accepts at most 31 nodes, so k <= 15.
-// GGML_CUDA_MOE_REDUCE_WIDE=1 (default off) takes up to 32 used experts (MiniCPM5-15B-A2.5B has 16): the node list then
-// goes to ggml_can_fuse_subgraph_ext(). Larger values use the per-operation path.
+// Up to 32 used experts are taken (MiniCPM5-15B-A2.5B has 16): the node list then goes to ggml_can_fuse_subgraph_ext().
+// GGML_CUDA_MOE_REDUCE_WIDE=0 keeps the limit of 15. Larger values use the per-operation path.
 static constexpr int MOE_WEIGHTED_REDUCTION_MAX_EXPERTS      = 15;
 static constexpr int MOE_WEIGHTED_REDUCTION_MAX_EXPERTS_WIDE = 32;
 
@@ -972,7 +972,7 @@ static bool ggml_cuda_match_moe_weighted_reduction(
 
     const int     n_expert_used = (int) weighted->ne[1];
     const int64_t n_tokens      = weighted->ne[2] * weighted->ne[3];
-    static const bool wide = [] { const char * e = getenv("GGML_CUDA_MOE_REDUCE_WIDE"); return e != nullptr && atoi(e) != 0; }();
+    static const bool wide = [] { const char * e = getenv("GGML_CUDA_MOE_REDUCE_WIDE"); return e == nullptr || atoi(e) != 0; }();
     if (n_expert_used < 2 || n_expert_used > (wide ? MOE_WEIGHTED_REDUCTION_MAX_EXPERTS_WIDE : MOE_WEIGHTED_REDUCTION_MAX_EXPERTS)) {
         return false;
     }
