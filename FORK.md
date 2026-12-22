@@ -4,8 +4,8 @@ This is a personal fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llam
 AMD Strix Halo (Radeon 8060S, `gfx1151`, RDNA 3.5) with the ROCm/HIP backend and unified memory. It is rebased on
 upstream master from time to time. Everything not listed here is upstream's.
 
-Current base: upstream `0da2b846c` (2026-12-14). The previous base was `42db93ea2` (2026-12-10); see "Rebase onto
-0da2b846c" below for what changed.
+Current base: upstream `18e1bd7e5` (2026-12-20). The previous base was `0da2b846c` (2026-12-14); see "Rebase onto
+18e1bd7e5" below for what changed.
 
 **Read this first**
 
@@ -59,12 +59,13 @@ All are environment variables read once per process. Unset means the default.
 | `GGML_CUDA_FATTN_INKLING_PREFILL_FLAGS_CACHE` | off | `1`: the prefill attention kernels' per-tile flags (a scan of the mask and relative-position index tensors, ~4 ms at 131072 keys x 1024 queries) are computed once per graph evaluation and shared by the attention layers that read the same two tensors, instead of once per layer. Bit-identical. The buffers belong to the backend context and are never moved, entries are dropped at the start of every evaluation that dispatches ops and when a node writes into either tensor; a captured graph holds the scan in front of its users and replays it | leave unset |
 | `GGML_CUDA_FATTN_VEC_GQA` | off | `1`: GQA variant of the vector flash-attention kernel when decoding with an indexed bias (measured slower than the per-head kernel on gfx1151) | leave unset |
 | `GGML_CUDA_INKLING_MOE` | on | dedicated IQ4_NL `MUL_MAT_ID` WMMA kernel on RDNA 3.5 | `=0` |
-| `LLAMA_DSPARK_GREEDY_CHAIN` | off | Inkling 2 DSpark draft: chain the rnn Markov head on the argmax and build no in-graph draws (fewer ops per draft). Probabilistic drafting (`--spec-draft-sampling probabilistic`) is then ignored | leave unset |
+| `LLAMA_DSPARK_GREEDY_CHAIN` | off | Inkling 2 DSpark draft: never ask for sampled drafts, so the draft graph is always the greedy one without in-graph draws (fewer ops per draft). Since upstream #34340 a greedy request (temperature 0) gets that graph by itself; the switch forces it for every request. Probabilistic drafting (`--spec-draft-sampling probabilistic`) is then ignored | leave unset |
 | `GGML_CUDA_MMID_Q8_MMQ_MIN` | `4` | RDNA 3.5: Q8_0 `MUL_MAT_ID` goes to MMQ from this many tokens (MMVQ below) | `=0` (stock table) |
 | `GGML_CUDA_SSM_CONV_STATE_LONG` | on | upstream's fused conv state of a recurrent layer (CONCAT of the state and the transposed input, state store, SSM_CONV, SILU) also takes prompt batches: above 32 tokens a second kernel splits the tokens into chunks of 32, reads the input in place and stores the state from the first chunk. Without it a prompt batch builds the concat through the strided-source kernel (812 us per layer at 512 tokens x 8192 channels, against 160 us for the whole chain). Same sums in the same order, bit-identical | `=0` |
 | `GGML_CUDA_CONV_2D_DW_BF16` | on | the depthwise conv takes bf16 kernels, so the PLE conv of qwen4exp runs as one direct conv instead of im2col + mul_mat (6 ms less per 512-token prompt batch). Not bit-identical to that form (summation order) | `=0` |
 | `GGML_CUDA_TOPK_MOE_160` | on | upstream's fused MoE router top-k (`topk_moe_cuda`) also takes 160 experts (MiniCPM5-15B-A2.5B): sigmoid, selection bias, top 16, weight normalization and scale in one kernel instead of 8 ops per layer. It multiplies by the reciprocal of the weight sum where the separate ops divide; on this model that moves the logits like any other arithmetic change (mean KLD 0.004, the ubatch-size floor). Other expert counts are not affected | `=0` |
 | `GGML_CUDA_MOE_REDUCE_WIDE` | on | upstream's fused weighted sum of the expert outputs takes up to 32 used experts instead of 15 (its matcher's node list no longer goes through the 31-node helper). MiniCPM5-15B-A2.5B (16 used) at 512 tokens: a 67 MB `MUL` and two add chains, 1.31 ms per layer, become one kernel of 0.41-0.51 ms. Same sums in the same order; the logits move at the ubatch-size floor (the kernel's multiply-add may contract). Models with 2 to 15 used experts take the fused sum either way | `=0` |
+| `GGML_CUDA_F32_TINY` | off | `1`: f32 matmuls with at most 4 values per row and at most 4 rows (the stream reads, mixes and writes of static hyper-connections: NemoChonk has 245 of them per token, over n_embd x n_tokens columns) run in one elementwise kernel, one thread per column, instead of the matrix-vector kernel with rows of 3 values or BLAS (`mmf-tiny.cu`). 1572864 columns (a 512-token batch): read 433 -> 40 us, mix 464 -> 165 us, write 377 -> 40 us. The sum has another order and fused multiply-adds, so it is not bit-identical; NemoChonk Nano reproduces the logits of the default path to the resolution of the logit file (see "NemoChonk Nano") | leave unset |
 | `GGML_CUDA_BF16_WMMA` | off | RDNA 3.5, prompt batches (64..4096 tokens): matmuls with 64..272 rows of at least 1024 values run on the bf16 WMMA instruction with all rows in one workgroup and a split K (`mmf-bf16-wmma.cu`). `1`: bf16 weights (BLAS widens them to f32 on every call); `2`: also q8_0 weights in that row range (MMQ runs row counts that are not a multiple of 128 on its fallback tiles). The activations are rounded to bf16 instead of being kept in f32 (bf16 weights) or quantized to 8 bits (q8_0 weights). Qwen4 hyper-connection down projections (260 rows of 8192) at 512 tokens: bf16 482 -> 300 us, q8_0 636 -> 200 us in the model | leave unset |
 | `GGML_CUDA_Q8_F16_WMMA` | off | RDNA 3.5, prompt batches: dense Q8_0 `MUL_MAT` (2-D, rows % 128, K % 32, f32 activations, at least 48 columns; `=<n>` sets that minimum) on the f32-accumulating fp16 WMMA (`mmq-f16-wmma.cu`). The activations are rounded to fp16 once per call (each column scaled by a power of two), the weights are staged as fp16 with their block scale, 256 rows x up to 128 columns per workgroup. ffn_gate 10752 x 3072 at 512 columns: 2.63 -> 1.77 ms; Nanbeige4.3-3B Q8_0 pp512 838 -> 1150-1170 t/s. Not bit-identical to MMQ and closer to f32-activation arithmetic (mean KLD against it 0.0008 where MMQ has 0.0037). | leave unset; `1` for a Q8_0 dense model whose prompt speed matters |
 | `GGML_CUDA_Q8_F16_WMMA_FUSE` | on (only with the switch above) | The residual `ADD` after a matmul and the SwiGLU after the gate/up matmuls are written by the matmul kernel as it stores its sums; same logits. `0` runs them as separate ops. | leave unset |
@@ -160,6 +161,22 @@ The DSpark draft of this model does not pay (within 4-6% of no draft at its best
 several slots); `LLAMA_SERVER_SPEC_MAX_SLOTS=1` keeps a server that has it at the no-draft speed under load.
 Profile, floors, the KLD table and what did not pay: `kernel-research/minicpm5/NOTES.md`.
 
+## NemoChonk Nano
+
+MoE model with 512 MXFP4 experts in a latent of 768 (10 used), recurrent GDP layers, 8 attention layers with an
+indexer, and three residual streams mixed by static hyper-connections; everything but the experts Q8_0. It needs
+upstream 18e1bd7e5 or later. `GGML_CUDA_F32_TINY=1` runs the 245 stream matmuls of a token (1 x 3, 3 x 3 and 3 x 1
+weights over n_embd x n_tokens columns) in one elementwise kernel: llama-bench pp2048 532 (upstream) -> 556 (this
+tree) -> 610 t/s and pp512 550 -> 593 -> 684 (medians of four interleaved rounds), with the logits of the default path reproduced to the resolution of the logit file (mean KLD 0,
+same top token 100%; this model's logits do not depend on the ubatch size, so its floor is zero). Decode is
+unchanged (tg128 29.0, 70-78% of the bandwidth roof). `GGML_CUDA_INKLING_F32_GEMM=2` (the router) and
+`GGML_CUDA_Q8_F16_WMMA=1` (the dense projections, which upstream's MMQ already runs at 15-16 TFLOPS) change the
+logits by a mean KLD of 0.0015-0.002 each for at most 4-5% of prompt throughput: left off. The model's own MTP block
+(`--spec-type draft-mtp --spec-draft-n-max 1`) gives 27.5 -> 36-38 t/s for one request and 45 -> 49-54 t/s with two
+streams; more draft tokens do not help one request and cost 15-25% with four streams. What was tried and did not
+pay (the experts on the fp16 WMMA kernel, a row-grid concat, a larger ubatch), the bytes a token reads and files with
+smaller dense tensors: `kernel-research/nemochonk/NOTES.md`.
+
 ## Suffix drafter
 
 `--spec-type suffix` adds a drafter without a model (`common/suffix-draft.*`). It keeps one token log per server
@@ -201,6 +218,8 @@ MiniCPM5-15B-A2.5B expert shapes (with `GGML_CUDA_Q8_F16_WMMA_ID=1`), `-o TOPK_M
 its 16-expert sum (fused by default; `GGML_CUDA_TOPK_MOE_160=0` and `GGML_CUDA_MOE_REDUCE_WIDE=0` give the separate ops).
 `-o MUL_MAT` (with `GGML_CUDA_Q8_F16_WMMA=1`) has the Nanbeige4.3-3B q8_0 shapes at 32..2048 columns and `-o FFN_BLOCK` the
 gate/up/SwiGLU/down/add chain that the same switch fuses.
+`-o MUL_MAT` (with `GGML_CUDA_F32_TINY=1`) has the NemoChonk hyper-connection shapes, and `-o MUL_MAT`, `-o MUL_MAT_ID`,
+`-o CONCAT` and `-o PAD` its dense, MXFP4 expert and GDP q/k/v and pad shapes (upstream kernels).
 `-o SSM_CONV_STATE` has the prompt-batch cases of the fused conv state, `-o MUL_MAT` (with `GGML_CUDA_BF16_WMMA=2`) the
 Qwen4 hyper-connection shapes, `-o CONV_2D_DW` the PLE conv with a bf16 kernel.
 `test-backend-ops -o FLASH_ATTN_EXT` and `-o MUL_MAT_ID` compare each added path against the
@@ -225,6 +244,72 @@ Measured on the rebased tree (`ca9b9bcc6`), on a GPU shared with an idle server:
 - `GGML_CUDA_INKLING_Q8_DENSE` is kept: the Inkling 2 Mini server sets it and it still pays there (prompt batches
   +3.5-4.5%, table above; tg64 unchanged at 36.0 / 35.9 t/s), although `GGML_CUDA_Q8_F16_WMMA` beats it on the models
   made of dense Q8_0 matmuls.
+
+## Rebase onto 18e1bd7e5 (2026-12-22)
+
+222 upstream commits, among them the NemoChonk model (#35028), its MTP (#35052) and recurrent rollback (#35206).
+Dropped: `CUDA: mmvq: quantize activations shared by consecutive products once` (the Q8_1 activation cache) together
+with the commit that removed it again on 2026-12-16; nothing else, upstream has not absorbed a whole fork commit. 73
+commits are carried, 22 of them adapted.
+
+Changed, because upstream moved or changed what the fork hooks into:
+
+- #35075 split `tests/test-backend-ops.cpp` into one file per op group (`tests/test-backend-ops/{gemm,conv,attention,
+  recurrent,fusion,other}.cpp`), and `--check-groups` fails a case that is registered from the wrong file. The fork's
+  cases moved with their group: every `MUL_MAT` / `MUL_MAT_ID` case (also the perf cases that sat between the
+  attention ones) to `gemm.cpp`, `MUL_MAT_VEC_SHARED`, the LoRA delta, `TOPK_MOE` and `MOE_REDUCE` to `fusion.cpp`,
+  `FFN_BLOCK` to `other.cpp` (its output is an `ADD`), the attention cases to `attention.cpp`. No case removed.
+  `FA_CAUSAL_MASK=1` no longer replaces the mask of upstream's sparse-mask cases (those with `n_kv_max`, #32741), which
+  promise at most `n_kv_max` visible keys per query; with a causal mask they compare garbage (41 failures).
+- #34340 gives the Inkling 2 DSpark draft a graph without the draw chain whenever every draw of the batch is an
+  argmax, and reads the drafted tokens from `h_nextn`. That is what `LLAMA_DSPARK_GREEDY_CHAIN=1` built; the switch
+  is now only the driver half (never ask for sampled drafts), the graph is upstream's. With `LLAMA_DSPARK_TOPK_LOG`
+  the draft rows keep their logits and are sampled on the host as before, since the log needs them.
+- #33180 and #33995 put the indexed bias into the MMA flash-attention kernel. Its template parameter sits next to
+  the fork's K/V row-list parameter; the row-list variant is instantiated without the indexed bias only.
+- #34215 lets `SSM_CONV` read and write BF16. The fork's fused conv state for prompt batches stays F32 (its matcher
+  checks the types) and sits next to upstream's templated kernel.
+- `llama-context.cpp`: the graph-reuse condition has upstream's `ggml_backend_sched_can_reuse` and the fork's ubatch
+  timing; the K/V row-list probe keeps upstream's `kv_rows_active` scan, then runs the fork's several-queries probe.
+- `server-context.cpp`: upstream's slot preemption and the fork's pass timing are neighbours.
+- The prefill flags cache of the backend context no longer has the Q8_1 cache next to it.
+
+Outputs, each against the build of the previous base (`aabd8861c`), wikitext 40 x 512, with the floor of that model
+(the old build at a 256-token ubatch):
+
+| model | switches | mean KLD new vs old | same top token | floor (256-token ubatch) | pp512 old -> new | tg128 old -> new |
+|---|---|---|---|---|---|---|
+| Nanbeige4.3-3B Q8_0 | none | 0 (max 6e-5, the resolution of the logit file) | 100% | 0 | 834 -> 1054 | 28.4 -> 28.4 |
+| | `GGML_CUDA_Q8_F16_WMMA=1` | 0 | 100% | 0 | 1196 -> 1166 | 28.4 -> 28.4 |
+| MiniCPM5-15B-A2.5B Q8_0 | none | 0 | 100% | 0.0041 | 1602 -> 1716 | 64.7 -> 64.8 |
+| | the three switches of its section | 0 (max 7e-5) | 99.98% | 0.0018 | 1767 -> 1829 | 61.3 -> 61.3 |
+| Qwen4-35B-A3B Q4_K_M | none | 0 (max 6e-5) | 99.99% | 0.0219 | 1156 -> 1275 | 41.1 -> 41.2 |
+| Inkling 2 Mini IQ4_NL (q8_0 cache) | `GGML_CUDA_INKLING_F32_GEMM=2 GGML_CUDA_INKLING_Q8_DENSE=1 GGML_CUDA_FATTN_INKLING_SMALL_SHORT=1` | 0.0004 | 99.2% | 0.0010 | 892 -> 919 | 36.6 -> 36.8 |
+
+One llama-bench round each (3 repetitions), so the speed columns say "not slower", not more; Nanbeige's 26% without a
+switch is upstream's MMQ (the dense Q8_0 matmuls of NemoChonk run at 15-16 TFLOPS on it, see
+`kernel-research/nemochonk/NOTES.md`). NemoChonk Nano itself: the build without switches reproduces upstream
+18e1bd7e5's logits (wikitext 20 x 512 and code 2 x 4096: mean KLD 0, maximum 6e-5, same top token 100%).
+
+Tests on the rebased tree (gfx1151): `test-backend-ops` 25229/25229 on the rebased series and 25250/25250 at the tip with the NemoChonk cases, `--check-groups` clean (35241 cases), and per
+switch against the CPU backend: `-o MUL_MAT` 3115/3115 with `GGML_CUDA_F32_TINY=1`, with `GGML_CUDA_BF16_WMMA=2`, and
+with `GGML_CUDA_INKLING_F32_GEMM=2 GGML_CUDA_INKLING_Q8_DENSE=1`; `-o MUL_MAT,FFN_BLOCK` 3122/3122 with
+`GGML_CUDA_Q8_F16_WMMA=1` (`FFN_BLOCK` 7/7 with `_FUSE=0`); `-o MUL_MAT_ID` 1804/1804 with
+`GGML_CUDA_Q8_F16_WMMA_ID=1` and with `GGML_CUDA_INKLING_MOE=0 GGML_CUDA_MMID_Q8_MMQ_MIN=0`; `-o FLASH_ATTN_EXT`
+4976/4976 with `GGML_CUDA_FATTN_INKLING_SMALL_SHORT=1 GGML_CUDA_FATTN_GQA_WMMA=1
+GGML_CUDA_FATTN_INKLING_PREFILL_FLAGS_CACHE=1 GGML_CUDA_FATTN_INKLING_PREFILL_GRID=2`, with
+`GGML_CUDA_FATTN_GQA_WMMA=1 FA_CAUSAL_MASK=1`, with `GGML_CUDA_FATTN_INKLING_PREFILL_V3=1 GGML_CUDA_FATTN_VEC_GQA=1`
+and with the three `GGML_CUDA_FATTN_INKLING*=0`; `-o TOPK_MOE,MOE_REDUCE,SSM_CONV_STATE,CONV_2D_DW` 746/746 with
+their four switches at `0`; `-o SITU,L2_CLIP,REL_BIAS,DEPTH_MIX,LOOP_CTRL` 86/86 with `GGML_CUDA_INKLING2_FUSION=0`;
+`-o GET_ROWS` 267/267 with `GGML_CUDA_GET_ROWS_SHORT=1`; `-o MUL_MAT,MUL_MAT_ID,FFN_BLOCK,MOE_REDUCE,TOPK_MOE` 5637/5637
+with `GGML_CUDA_DISABLE_FUSION=1`; `test-flash-attn-indexed-bias`, `test-rel-pos-fill`, `test-suffix-draft` pass.
+
+Not checked at this rebase: a build of every intermediate commit (only the tip was built), llama-server with the
+Inkling 2 DSpark draft (the path #34340 changed under `LLAMA_DSPARK_GREEDY_CHAIN`), the suffix drafter and the LoRA
+switches in a server, the K/V row lists in a qwen4exp model, Qwen4-35B-A3B Q8_0, and any model at depth. Check the
+DSpark draft (accepted tokens and speed against the running build) before a server moves to this base.
+
+Known and unchanged: `test-backend-ops -o SHORT_CONV` with `GGML_CUDA_INKLING2_FUSION=0` (see the previous rebase).
 
 ## Rebase onto 0da2b846c (2026-12-14)
 

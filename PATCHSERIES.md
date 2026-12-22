@@ -1,6 +1,6 @@
 # Patch series of this fork
 
-Base: upstream `0da2b846c`. The fork is 74 commits in 22 series (0-21) plus one docs commit per rebase, ordered so that the generic, low-risk changes come
+Base: upstream `18e1bd7e5`. The fork is 76 commits in 23 series (0-22) plus one docs commit per rebase, ordered so that the generic, low-risk changes come
 first and each feature series can be dropped or replaced on its own when upstream absorbs it. Titles follow
 upstream's `<module> : <title>` / `CUDA: ...` / `HIP: ...` style. FORK.md has the full table of runtime switches.
 
@@ -21,7 +21,7 @@ How to use this when upstream moves:
 | 0 | upstream backport: `CUDA: pad` | 1 | - |
 | 1 | tests | 5 | - |
 | 2 | profiling tools | 4 | - |
-| 3 | RDNA 3.5 changes for any model | 4 | 2 (textual: the Q8_1 cache invalidation sits next to the op-stats hooks in `ggml-cuda.cu`); upstream #34122 covers its main case, see below |
+| 3 | RDNA 3.5 changes for any model | 3 | - (its Q8_1 activation cache was dropped at the rebase onto 18e1bd7e5, see series 21) |
 | 4 | Inkling 2 fusions and glue kernels | 3 | - |
 | 5 | Inkling 2 decode and verify attention | 4 | - |
 | 6 | Inkling 2 prefill attention | 4 | 5 (shared `fattn-inkling.cuh` declarations and dispatch lines in `fattn.cu`); 3 (textual: the flags cache sits next to the Q8_1 cache in `common-context.cuh` / `ggml-cuda.cu`) |
@@ -38,8 +38,9 @@ How to use this when upstream moves:
 | 17 | kernel-research: Inkling 2 DSpark notes, docs | 2 | 13 (same directory); the docs commit touches FORK.md and this file |
 | 18 | LoRA adapters: cheaper deltas, merged copies, server switches | 8 | - (added on top on 2026-12-12; the docs commit touches FORK.md and this file) |
 | 19 | dense Q8_0 prompt matmuls on the fp16 WMMA (RDNA 3.5) | 4 | - (added on top on 2026-12-14; the docs commit touches FORK.md and this file; `fusion.cu` gains one matcher in front of the others) |
-| 21 | housekeeping: removal of the Q8_1 activation cache, docs | 2 | 3 (reverts its third commit; at the next rebase drop both instead of carrying them) |
+| 21 | housekeeping: docs of the removal of the Q8_1 activation cache | 1 | - (touches FORK.md and this file) |
 | 20 | MiniCPM5-15B-A2.5B: router and expert-sum fusions, GQA attention, expert matmuls on the fp16 WMMA | 8 | 19 (the expert kernel is in `mmq-f16-wmma.cu` and uses its staging); added on top on 2026-12-15, after the rebase docs commit; its docs commit touches FORK.md and this file |
+| 22 | NemoChonk Nano: tests, tiny f32 matmuls of static hyper-connections | 3 | - (added on top on 2026-12-22, after the rebase onto 18e1bd7e5; its docs commit touches FORK.md and this file) |
 
 ## 0. Upstream backport
 
@@ -86,11 +87,10 @@ statistics sit in `ggml_cuda_mul_mat_id`, which upstream moved to `mm.cu` (#3451
 
 - `HIP: mmq: 16-column tiles for MUL_MAT_ID on RDNA3.5` (no switch)
 - `HIP: mmvq: Q8_0 MUL_MAT_ID on MMQ from 4 tokens on RDNA3.5` (`GGML_CUDA_MMID_Q8_MMQ_MIN`, default 4)
-- `CUDA: mmvq: quantize activations shared by consecutive products once` (`GGML_CUDA_MMVQ_Q8_CACHE`; removed again by series 21)
 - `HIP: fattn-vec: keep the null check of the mask pointer with an indexed bias` (no switch)
 
 Tests: `-o MUL_MAT_ID`, `-o MUL_MAT_VEC_SHARED`, `perf -o FLASH_ATTN_EXT` with `FA_PERF_INDEXED_BIAS=1` (see the
-commit). All four are bit-identical to upstream except the MMQ crossover (a different kernel for 4..8 tokens).
+commit). All three are bit-identical to upstream except the MMQ crossover (a different kernel for 4..8 tokens).
 
 Upstreamability gaps: closest to upstreamable of all series. Upstream tunes crossovers in tables, not env switches
 (`get_mmvq_mmid_max_batch` per architecture, e.g. #34209 for RDNA2), so the Q8_0 crossover would become a table row
@@ -538,12 +538,11 @@ policy that upstream would rather derive from measured acceptance than from a sl
 
 ## 21. Housekeeping (2026-12-16)
 
-- `CUDA: mmvq: remove the Q8_1 activation cache (GGML_CUDA_MMVQ_Q8_CACHE)`
 - `docs : housekeeping: Q8_1 cache removed, Qwen4 rebase check, FORK.md and PATCHSERIES.md`
 
-The first commit is the reverse of the third commit of series 3 as it stood after the rebase (`common-context.cuh`,
-`ggml-cuda.cu`, `mmvq.cu`; `mmvq.cu` has upstream's text again at that place). At the next rebase drop that commit and
-this one together. Inkling 2 Mini IQ4_NL (q8_0 cache, the server's switches), a decoded token: 1980 dispatches and 1.08 kernels per `MUL_MAT` with the cache on and off (2508 and 1.06 with a LoRA adapter on the attention), llama-bench tg128 over three interleaved rounds 36.06 / 36.14 / 35.93 t/s with it and 36.10 / 36.16 / 36.29 without, 32.35 / 32.99 / 33.05 against 31.75 / 33.02 / 33.02 at 16384 tokens of depth; llama-server with the DSpark draft, the same four prompts: the same tokens and accepted drafts, 31.8 against 31.4 t/s in the round without a cold start. Nanbeige4.3-3B Q8_0: 534 dispatches and 1.01 kernels per `MUL_MAT` either way. Qwen4-35B-A3B Q4_K_M is the one model measured where the cache still saved launches (1.46 against 1.51 kernels per `MUL_MAT`, 22 per token): tg128 41.62 / 41.24 t/s with it, 41.41 / 41.05 without and 41.27 / 41.40 on the tree without the cache code, at most 0.5% and inside the spread of the rounds. MiniCPM5-15B-A2.5B Q8_0: 532 dispatches and 1.01 kernels per `MUL_MAT` either way.
+Until the rebase onto 18e1bd7e5 this series also held `CUDA: mmvq: remove the Q8_1 activation cache
+(GGML_CUDA_MMVQ_Q8_CACHE)`, the reverse of what was the third commit of series 3 (`CUDA: mmvq: quantize activations
+shared by consecutive products once`). Both were dropped at that rebase; the measurements that led to the removal: Inkling 2 Mini IQ4_NL (q8_0 cache, the server's switches), a decoded token: 1980 dispatches and 1.08 kernels per `MUL_MAT` with the cache on and off (2508 and 1.06 with a LoRA adapter on the attention), llama-bench tg128 over three interleaved rounds 36.06 / 36.14 / 35.93 t/s with it and 36.10 / 36.16 / 36.29 without, 32.35 / 32.99 / 33.05 against 31.75 / 33.02 / 33.02 at 16384 tokens of depth; llama-server with the DSpark draft, the same four prompts: the same tokens and accepted drafts, 31.8 against 31.4 t/s in the round without a cold start. Nanbeige4.3-3B Q8_0: 534 dispatches and 1.01 kernels per `MUL_MAT` either way. Qwen4-35B-A3B Q4_K_M is the one model measured where the cache still saved launches (1.46 against 1.51 kernels per `MUL_MAT`, 22 per token): tg128 41.62 / 41.24 t/s with it, 41.41 / 41.05 without and 41.27 / 41.40 on the tree without the cache code, at most 0.5% and inside the spread of the rounds. MiniCPM5-15B-A2.5B Q8_0: 532 dispatches and 1.01 kernels per `MUL_MAT` either way.
 Tests: `test-backend-ops -o MUL_MAT_VEC_SHARED` 12/12, `-o MUL_MAT` 2960/2960 (also with the Inkling server's switches),
 `-o MUL_MAT_ID` 1603/1603 on the tree without the cache.
 
@@ -555,6 +554,45 @@ It can go once that server runs the fp16 WMMA switch instead, which changes its 
 
 The Qwen4-35B-A3B check that the rebase left open is in FORK.md ("Housekeeping"): logits reproduced, speed within the
 spread of the rounds.
+
+## 22. NemoChonk Nano
+
+Added on top on 2026-12-22, after the rebase onto 18e1bd7e5 (the first upstream base with the model).
+
+- `tests : test-backend-ops: NemoChonk Nano shapes`
+- `CUDA: mmf: f32 matmuls of at most 4 x 4 weights in one elementwise kernel (GGML_CUDA_F32_TINY, default off)`
+- `docs : NemoChonk Nano: notes, rebase onto 18e1bd7e5, FORK.md and PATCHSERIES.md`
+
+The kernel is a new file (`mmf-tiny.cu`) and one early exit in `ggml_cuda_mul_mat` (`mm.cu`), after the bf16 WMMA
+one. It takes 2-D contiguous f32 operands with K <= 4 and at most 4 rows, any number of columns.
+
+Tests: `-o MUL_MAT` 3115/3115 with the switch, the cases with m, k in {1, 3} x {1, 3}, 4 x 4, 2 x 4 and 1 x 1 at 1, 257,
+3072 and 21504 columns reach it. NemoChonk Nano MXFP4-Q8_0: mean KLD 0 against the default path (wikitext 20 x 512),
+pp2048 556 -> 610 t/s (532 on upstream), medians of four interleaved rounds.
+
+Upstreamability gaps: upstream would rather fix the dispatch than add a kernel behind a switch: a `MUL_MAT` whose
+weight matrix has one row of 3 values goes to the matrix-vector kernel with the operands swapped (one wave per
+"row" of 3), and 3 x 3 goes to BLAS. A PR would make the tiny case a row of the dispatch table with numbers on
+NVIDIA, and would have to say what the summation order is (it differs from both paths it replaces). A model-side
+alternative is to build the stream mixes from `SCALE` / `ADD` or a dedicated op, as the DSV4 hyper-connections do.
+
+## Rebase onto 18e1bd7e5 (2026-12-22)
+
+Series 0-20 are carried in order; of series 3 the Q8_1 activation cache is gone and of series 21 the commit that
+removed it (they cancelled; `git diff` of the two trees shows no trace in `mmvq.cu`, `common-context.cuh` or
+`ggml-cuda.cu`). What moved under the series:
+
+- series 1, 3, 14, 16, 18, 19, 20 (every commit with test cases): `tests/test-backend-ops.cpp` is now one file per
+  op group (#35075). The cases are registered from the file of their group (`--check-groups`).
+- series 9 (`LLAMA_DSPARK_GREEDY_CHAIN`) and 15 (`LLAMA_DSPARK_TOPK_LOG`): upstream #34340 builds the greedy DSpark
+  graph itself and reads the drafts from `h_nextn`. The first keeps its line in `common/speculative.cpp` and no
+  longer touches `src/models/dspark.cpp`; the second keeps the logits of the draft rows when the log is on.
+- series 11: the MMA kernel has upstream's indexed-bias parameter (#33180) next to `use_kv_rows`.
+- series 14: the fused conv state sits next to upstream's BF16 `SSM_CONV` template (#34215).
+- series 2, 6, 10, 11: adjacent insertions in `llama-context.cpp`, `server-context.cpp`, `common-context.cuh`.
+
+Verification is in FORK.md ("Rebase onto 18e1bd7e5"): the full `test-backend-ops` run, every switch on and off, and
+the logits of five models against the previous base. Only the tip was built.
 
 ## Rebase onto 0da2b846c (2026-12-14)
 
