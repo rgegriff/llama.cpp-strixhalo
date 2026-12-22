@@ -1246,6 +1246,13 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
+    // NemoChonk static hyper-connections: 3 residual streams over n_embd * n_tokens columns, a read (1 x 3), a mix
+    // (3 x 3) and a write (3 x 1); with GGML_CUDA_F32_TINY=1 the tiny f32 kernel takes them
+    for (int n : { 1, 257, 3072, 3072*7 }) {
+        for (auto mk : std::vector<std::pair<int, int>>{ {1, 3}, {3, 3}, {3, 1}, {4, 4}, {2, 4}, {1, 1} }) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
+        }
+    }
     // Qwen4-35B-A3B prompt batches: the small f32 and bf16 matmuls (beta/alpha, shared expert gate, MoE router, PLE),
     // the hyper-connection down + inject rows (260 rows of 8192) and up, and the dense q8_0 projections
     for (int n : { 512, 37 }) {
@@ -1661,6 +1668,17 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 5, 2, true,  384, 129, 288));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8, 4, false, 256, 128, 256, 384, true, true));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8, 4, true,  256, 128, 256, 0, false, true));
+    // NemoChonk Nano MXFP4 experts in a latent of 768: 512 experts, 10 used, up 768 -> 4096 (the slots share the
+    // token's activations) and down 4096 -> 768
+    for (int64_t n : {1, 7, 100, 512, 1024}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 512, 10, true,  4096, n,  768));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 512, 10, false,  768, n, 4096));
+    }
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 4, 4, true,  256, 512, 256));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 5, 2, false, 128, 300, 320));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 5, 2, true,  384, 129, 288));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8, 4, false, 256, 128, 256, 384, true, true));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8, 4, true,  256, 128, 256, 0, false, true));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8, true,  256, 512, 128));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8, false, 256, 512, 128));
     // Qwen4-35B-A3B Q8_0 experts (256, 8 used): gate/up 512 x 2048 with broadcast activations, down 2048 x 512,
@@ -2056,7 +2074,6 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32,  128, n, 2304, {1, 1}, {1, 1}));
     }
 
-
     // MoE expert projections at decode sizes, 256 experts, 8 used: gate/up [2048 -> 512] and down [512 -> 2048]
     for (int n : {1, 2, 4, 8}) {
         for (ggml_type t : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS}) {
@@ -2179,5 +2196,20 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         for (auto mk : std::vector<std::pair<int, int>>{ {4096, 2048}, {2048, 4096}, {256, 2048}, {512, 2048}, {2048, 512} }) {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
         }
+    }
+    // NemoChonk Nano (hidden 3072, 3 residual streams, 512 MXFP4 experts of 4096 in a latent of 768, 10 used): the
+    // hyper-connection read, mix and write at decode and a 512-token batch, the dense q8_0 projections, the experts
+    for (int n : { 3072, 3072*512 }) {
+        for (auto mk : std::vector<std::pair<int, int>>{ {1, 3}, {3, 3}, {3, 1} }) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
+        }
+    }
+    for (int n : { 1, 512, 2048 }) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 512, n, 3072, {1, 1}, {1, 1}));
+        for (auto mk : std::vector<std::pair<int, int>>{ {9216, 3072}, {4608, 3072}, {3072, 3072}, {1536, 3072}, {3072, 1536}, {768, 3072}, {3072, 768}, {4096, 3072}, {3072, 4096}, {12288, 3072}, {3072, 12288} }) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 512, 10, true,  4096, n,  768));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 512, 10, false,  768, n, 4096));
     }
 }

@@ -4708,6 +4708,10 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     }
 
     // contiguous with ne[3] > 65535 (CUDA grid y limit)
+    // NemoChonk GDP q/k/v: the three projections of a token joined along dim 0 (3072 + 9216, then + 4608)
+    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3072, 7, 1, 1}, 9216, 0, 0));
+    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {12288, 33, 1, 1}, 4608, 0, 0));
+    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {12288, 1, 1, 1}, 4608, 0, 0));
     test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {4, 2, 1, 70000}, 2, 2, 0));
 
     // non-contiguous with ne[2] or ne[3] > 65535 (CUDA grid y/z limit)
@@ -4912,6 +4916,10 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     // more than 65535 rows or slices, beyond the CUDA grid.y/grid.z limit
     test_cases.emplace_back(new test_pad(GGML_TYPE_F32, {4, 70000, 1, 1}, 1, 1, false));
     test_cases.emplace_back(new test_pad(GGML_TYPE_F32, {4, 70000, 1, 1}, 1, 1, true));
+    // NemoChonk GDP: the values padded to the state width, the query padded to 3 updates per token, the gate
+    test_cases.emplace_back(new test_pad_ext(GGML_TYPE_F32, {64, 24, 3, 7}, 0, 64, 0, 0, 0, 0, 0, 0, 0, false));
+    test_cases.emplace_back(new test_pad_ext(GGML_TYPE_F32, {128, 24, 1, 7}, 0, 0, 0, 0, 2, 0, 0, 0, 0, false));
+    test_cases.emplace_back(new test_pad_ext(GGML_TYPE_F32, {24, 1, 7, 1}, 0, 0, 0, 2, 0, 0, 0, 0, 0, false));
     test_cases.emplace_back(new test_pad_ext(GGML_TYPE_F32, {4, 2, 300, 300}, 1, 1, 0, 0, 0, 0, 0, 0, 0, false));
     test_cases.emplace_back(new test_pad_ext(GGML_TYPE_F32, {3, 2, 2, 1}, 5, 4, 3, 2, 3, 0, 0, 0, 0, true));
     test_cases.emplace_back(new test_pad_ext(GGML_TYPE_F32, {6, 4, 2, 1}, 5, 4, 3, 2, 0, 0, 0, 0, 1, true));
@@ -5345,5 +5353,15 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     }
     for (int n : { 331, 512 }) {
         test_cases.emplace_back(new test_ffn_block(GGML_TYPE_Q8_0, 3072, 10752, n));
+    }
+    // NemoChonk GDP q/k/v joined along dim 0, one token and a 512-token batch
+    for (int n : { 1, 512, 2048 }) {
+        test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3072, n, 1, 1}, 9216, 0, 0));
+        test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {12288, n, 1, 1}, 4608, 0, 0));
+    }
+    // NemoChonk GDP pads, one token and a 512-token batch
+    for (int n : { 1, 512 }) {
+        test_cases.emplace_back(new test_pad_ext(GGML_TYPE_F32, {64, 24, 3, n}, 0, 64, 0, 0, 0, 0, 0, 0, 0, false));
+        test_cases.emplace_back(new test_pad_ext(GGML_TYPE_F32, {128, 24, 1, n}, 0, 0, 0, 0, 2, 0, 0, 0, 0, false));
     }
 }
