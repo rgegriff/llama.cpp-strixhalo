@@ -2,6 +2,7 @@
 #include "common-context.cuh"
 #include "mm.cuh"
 #include "mmf-bf16-wmma.cuh"
+#include "mmf-tiny.cuh"
 #include "mmq-f16-wmma.cuh"
 #include "convert.cuh"
 #include "fp8.cuh"
@@ -470,6 +471,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false; // no weight scale applied in-kernel
     }
     if (ggml_cuda_mul_mat_bf16_wmma(ctx, src0, src1, dst)) {
+        return false;
+    }
+    if (ggml_cuda_mul_mat_f32_tiny(ctx, src0, src1, dst)) {
         return false;
     }
     if (ggml_cuda_mul_mat_q8_f16_wmma(ctx, src0, src1, dst)) {
