@@ -330,6 +330,258 @@ static __global__ void gq_combine(const float * __restrict__ part_O, const float
     out[((int64_t) q*n_hq + hq)*GQ_D + d] = acc == 0.0f && L == 0.0f ? 0.0f : acc/L; // zeros for a fully masked query, as ggml-cpu
 }
 
+// ---- few queries (decode, the verify batches of speculative decoding), any number of query heads per K/V head ----
+// GGML_CUDA_FATTN_GQA_SMALL=1 (default off). The tile loop is gq_attn's, the columns are not: a workgroup serves the
+// qt_size queries of a query tile for all gqa query heads of its K/V head, as gqa*qt_size <= 256 columns
+// (column = head*qt_size + query) packed 16 to a wave. Only the ceil(columns / 16) waves that hold columns run the WMMAs
+// and the softmax, all 16 waves load the K and V tiles: every K/V row is read once per (query tile, K/V head) whatever
+// the ratio, and 1 query of ratio 6 costs the arithmetic of one wave, 8 queries that of three.
+
+// flags[kt*n_qt + qt] for key tile kt and the queries of query tile qt: 2 every mask value is -inf, 3 every value is
+// zero, 1 every query has one value for the tile, 0 otherwise. grid (n_kt, n_qt), GQ_KT threads (one per key).
+static __global__ void gq_small_flags(const half * __restrict__ mask, int64_t mask_stride, int n_q, int qt_size, uint8_t * __restrict__ flags) {
+    const int kt = blockIdx.x, qt = blockIdx.y, t = threadIdx.x;
+    const int q0 = qt*qt_size, q1 = min(q0 + qt_size, n_q);
+    bool uni = true, inf = true, zero = true;
+    for (int q = q0; q < q1; ++q) {     // at most 256 queries
+        const half * row  = mask + (int64_t) q*mask_stride + (int64_t) kt*GQ_KT;
+        const float ref_m = __half2float(row[0]), x = __half2float(row[t]);
+        uni = uni && x == ref_m; inf = inf && x == -INFINITY; zero = zero && x == 0.0f;
+    }
+    const bool all_uni  = __syncthreads_and(uni);
+    const bool all_inf  = __syncthreads_and(inf);
+    const bool all_zero = __syncthreads_and(zero);
+    if (t == 0) {
+        flags[(int64_t) kt*gridDim.y + qt] = all_inf ? 2 : (all_zero ? 3 : (all_uni ? 1 : 0));
+    }
+}
+
+// Arguments as gq_attn; gqa query heads per K/V head, qt_size queries per workgroup (gqa*qt_size <= 256);
+// grid (query tiles, splits, K/V heads). Every loop over the keys ends at kt_end.
+__launch_bounds__(GQ_NT)
+static __global__ void gq_small(
+        const float * __restrict__ Q, int64_t q_stride_q, int64_t q_stride_h,
+        const char * __restrict__ K, const char * __restrict__ V, int64_t kv_stride_k, int64_t kv_stride_h,
+        const half * __restrict__ mask, int64_t mask_stride, const uint8_t * __restrict__ flags,
+        int n_q, int qt_size, int gqa, int n_kv, int n_hq, int kt_per_split, float scale,
+        float * __restrict__ part_O, float2 * __restrict__ part_ml) {
+    __shared__ uint4 lds[GQ_LDS_K + GQ_LDS_V];
+
+    const int tid = threadIdx.x, lane = tid % GQ_WAVE, w = tid / GQ_WAVE, l16 = lane % 16, hh = lane / 16;
+    const int hk = blockIdx.z, split = blockIdx.y, qt = blockIdx.x, n_qt = gridDim.x, qbase = qt*qt_size;
+    const int n_col = gqa*qt_size;
+    // the waves past the last column only load tiles; the columns past the last one of a wave and the queries past n_q
+    // (a last query tile that is not full) repeat a valid one and store nothing
+    const bool comp  = __builtin_amdgcn_readfirstlane(w) < (n_col + 15)/16;
+    const int  col   = w*16 + l16, colc = min(col, n_col - 1);
+    const int  hq    = hk*gqa + colc/qt_size, q_out = qbase + colc % qt_size, q = min(q_out, n_q - 1);
+    const bool store = col < n_col && q_out < n_q;
+    const int n_kt = n_kv/GQ_KT;
+    const int kt_begin = split*kt_per_split, kt_end = min(kt_begin + kt_per_split, n_kt);
+    const half * mrow = mask + (int64_t) q*mask_stride;
+    const char * Kh = K + (int64_t) hk*kv_stride_h, * Vh = V + (int64_t) hk*kv_stride_h;
+
+    gq_halfx16 Qb[GQ_D/16];
+    {
+        const float4 * qp = (const float4 *) (Q + (int64_t) q*q_stride_q + (int64_t) hq*q_stride_h);
+#pragma unroll
+        for (int dt = 0; dt < GQ_D/16; ++dt) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const float4 x = qp[dt*4 + c];
+                Qb[dt][4*c + 0] = (_Float16) (x.x*scale); Qb[dt][4*c + 1] = (_Float16) (x.y*scale);
+                Qb[dt][4*c + 2] = (_Float16) (x.z*scale); Qb[dt][4*c + 3] = (_Float16) (x.w*scale);
+            }
+        }
+    }
+    gq_floatx8 O[GQ_D/16];
+#pragma unroll
+    for (int dt = 0; dt < GQ_D/16; ++dt) O[dt] = (gq_floatx8) {0, 0, 0, 0, 0, 0, 0, 0};
+    float m = -1e30f, l = 0.0f;
+
+    // one flag per (key tile, workgroup), the same value in every lane: the key loop is scalar
+    auto flag_at = [&](int kt) { return (int) __builtin_amdgcn_readfirstlane((uint32_t) flags[(int64_t) kt*n_qt + qt]); };
+    auto next_tile = [&](int kt) {
+        while (kt < kt_end && flag_at(kt) == 2) ++kt;
+        return kt;
+    };
+    auto uni = [](int c, int limit) { return __builtin_amdgcn_readfirstlane(c) < limit; };
+
+    // thread tid holds chunk kdc (16 bytes) of keys kkey0 and kkey0 + 32; the first GQ_NVT threads chunk vdc of the 4 keys
+    // of group vkg0
+    typedef uint32_t pk_t[2][4]; typedef uint32_t pv_t[4][4];
+    const int kkey0 = tid/16, kdc = tid % 16, vdc = tid % 16, vkg0 = tid/16;
+    const int klds0 = kkey0*GQ_K_LD16 + kdc;
+    auto load_k = [&](int kt, pk_t & pk) {
+        const char * kp = Kh + ((int64_t) kt*GQ_KT + kkey0)*kv_stride_k + kdc*16;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint4 x = *(const uint4 *) (kp + (int64_t) i*(GQ_NT/16)*kv_stride_k);
+            pk[i][0] = x.x; pk[i][1] = x.y; pk[i][2] = x.z; pk[i][3] = x.w;
+        }
+    };
+    auto load_v = [&](int kt, pv_t & pv) {
+        if (uni(tid, GQ_NVT)) {
+            const char * vp = Vh + ((int64_t) kt*GQ_KT + vkg0*4)*kv_stride_k + vdc*16;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint4 x = *(const uint4 *) (vp + (int64_t) i*kv_stride_k);
+                pv[i][0] = x.x; pv[i][1] = x.y; pv[i][2] = x.z; pv[i][3] = x.w;
+            }
+        }
+    };
+    auto store_k = [&](const pk_t & pk) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            lds[klds0 + i*(GQ_NT/16)*GQ_K_LD16] = make_uint4(pk[i][0], pk[i][1], pk[i][2], pk[i][3]);
+        }
+    };
+    // V is stored transposed (row = dimension, 64 keys), the chunks of a row swizzled against LDS bank conflicts
+    auto store_v = [&](const pv_t & pv) {
+        uint2 * dstv = (uint2 *) (lds + GQ_LDS_K);
+        if (uni(tid, GQ_NVT)) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t sel = (j & 1) ? 0x07060302u : 0x05040100u;
+                const uint32_t a = __builtin_amdgcn_perm(pv[1][j/2], pv[0][j/2], sel);
+                const uint32_t b = __builtin_amdgcn_perm(pv[3][j/2], pv[2][j/2], sel);
+                const int row = vdc*8 + j, chunk = (vkg0/2) ^ gq_vswz(row);
+                dstv[row*(GQ_V_LD16*2) + chunk*2 + (vkg0 & 1)] = make_uint2(a, b);
+            }
+        }
+    };
+
+    int kt = next_tile(kt_begin);
+    if (kt < kt_end) {
+        pk_t pk; pv_t pv = {};
+        load_k(kt, pk); load_v(kt, pv); store_k(pk); store_v(pv);
+    }
+    __syncthreads();
+    const uint4 * Ks = lds, * Vt = lds + GQ_LDS_K;
+    const uint4 * vp0 = Vt + l16*GQ_V_LD16 + (l16 >> 3), * vp1 = Vt + l16*GQ_V_LD16 + ((l16 >> 3) ^ 1);
+    const uint32_t sel_lo = hh ? 0x01000504u : 0x05040100u, sel_hi = hh ? 0x03020706u : 0x07060302u;
+    auto ld_v = [&](int dt, int sub) {
+        const int o = dt*16*GQ_V_LD16 + 2*(sub ^ (dt % 4));
+        union { uint4 u[2]; gq_halfx16 h; } r; r.u[0] = vp0[o]; r.u[1] = vp1[o]; return r.h;
+    };
+    while (kt < kt_end) {       // kt grows by at least 1 per pass
+        const int  flag  = flag_at(kt);
+        const bool work  = comp && flag != 2;
+        const int  kbase = kt*GQ_KT;
+        const int  kt_nx = next_tile(kt + 1);
+        const int  kt_ld = min(kt_nx, kt_end - 1);      // after the last tile: a load and a store nobody reads
+        pk_t pk; load_k(kt_ld, pk);
+        uint32_t ph[GQ_NSUB][4];        // P as packed halves
+        float alpha[GQ_STEPS]; bool resc[GQ_STEPS];
+        if (work) {
+            const float brow = flag == 1 ? __half2float(mrow[kbase]) : 0.0f;
+#pragma unroll
+            for (int step = 0; step < GQ_STEPS; ++step) {
+                gq_floatx8 s[GQ_SUBS];
+#pragma unroll
+                for (int ss = 0; ss < GQ_SUBS; ++ss) {
+                    const int sub = step*GQ_SUBS + ss;
+                    const uint4 * kp = Ks + (sub*16 + l16)*GQ_K_LD16;
+                    gq_halfx16 kf[GQ_LA];
+#pragma unroll
+                    for (int i = 0; i < GQ_LA; ++i) kf[i] = gq_ld_frag(kp, 2*i);
+                    gq_floatx8 c = (gq_floatx8) {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+                    for (int dt = 0; dt < GQ_D/16; ++dt) {
+                        const gq_halfx16 a = kf[dt % GQ_LA];
+                        if (dt + GQ_LA < GQ_D/16) kf[dt % GQ_LA] = gq_ld_frag(kp, 2*(dt + GQ_LA));
+                        c = gq_wmma(a, Qb[dt], c);
+                    }
+                    gq_sched_pipeline();
+                    s[ss] = c;
+                }
+                if (flag == 1) {
+#pragma unroll
+                    for (int ss = 0; ss < GQ_SUBS; ++ss)
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) s[ss][e] += brow;
+                } else if (flag == 0) {
+#pragma unroll
+                    for (int ss = 0; ss < GQ_SUBS; ++ss)
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) {
+                            const int k = kbase + (step*GQ_SUBS + ss)*16 + 2*e + hh;
+                            s[ss][e] += __half2float(mrow[k]);
+                        }
+                }
+                float mt = s[0][0];
+#pragma unroll
+                for (int ss = 0; ss < GQ_SUBS; ++ss)
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) mt = fmaxf(mt, s[ss][e]);
+                mt = fmaxf(mt, gq_xchg16(mt));
+                const float m_old = m, mn = fmaxf(m, mt);
+                alpha[step] = __expf(m - mn);
+                m = mn;
+                float ps = 0.0f;
+#pragma unroll
+                for (int ss = 0; ss < GQ_SUBS; ++ss)
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) { const float p = __expf(s[ss][e] - mn); s[ss][e] = p; ps += p; }
+                l = l*alpha[step] + ps;
+                resc[step] = __builtin_amdgcn_ballot_w32(mn != m_old) != 0;
+#pragma unroll
+                for (int ss = 0; ss < GQ_SUBS; ++ss)
+#pragma unroll
+                    for (int e2 = 0; e2 < 4; ++e2) ph[step*GQ_SUBS + ss][e2] = gq_pack_half2(s[ss][2*e2], s[ss][2*e2 + 1]);
+            }
+        }
+        __syncthreads();        // every wave is done with the K tile
+        store_k(pk);
+        pv_t pv = {}; load_v(kt_ld, pv);
+        if (work) {
+#pragma unroll
+            for (int step = 0; step < GQ_STEPS; ++step) {
+                if (resc[step]) {
+#pragma unroll
+                    for (int dt = 0; dt < GQ_D/16; ++dt) O[dt] *= alpha[step];
+                }
+#pragma unroll
+                for (int ss = 0; ss < GQ_SUBS; ++ss) {
+                    const int sub = step*GQ_SUBS + ss;
+                    // P^T fragment, see gq_attn
+                    union { uint32_t u[8]; gq_halfx16 h; } r;
+#pragma unroll
+                    for (int e2 = 0; e2 < 4; ++e2) {
+                        const uint32_t x = ph[sub][e2], y = gq_xchg16(x);
+                        r.u[2*e2]     = __builtin_amdgcn_perm(y, x, sel_lo);
+                        r.u[2*e2 + 1] = __builtin_amdgcn_perm(y, x, sel_hi);
+                    }
+                    const gq_halfx16 Pb = r.h;
+                    gq_halfx16 vf[GQ_LA];
+#pragma unroll
+                    for (int i = 0; i < GQ_LA; ++i) vf[i] = ld_v(i, sub);
+#pragma unroll
+                    for (int dt = 0; dt < GQ_D/16; ++dt) {
+                        const gq_halfx16 a = vf[dt % GQ_LA];
+                        if (dt + GQ_LA < GQ_D/16) vf[dt % GQ_LA] = ld_v(dt + GQ_LA, sub);
+                        O[dt] = gq_wmma(a, Pb, O[dt]);
+                    }
+                    gq_sched_pipeline();
+                }
+            }
+        }
+        __syncthreads();        // every wave is done with the V tile
+        store_v(pv);
+        kt = kt_nx;
+    }
+
+    l += gq_xchg16(l);
+    if (store) {
+        float * op = part_O + (((int64_t) split*n_hq + hq)*n_q + q)*GQ_D;
+#pragma unroll
+        for (int dt = 0; dt < GQ_D/16; ++dt)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) op[dt*16 + 2*e + hh] = O[dt][e];
+        if (hh == 0) part_ml[((int64_t) split*n_hq + hq)*n_q + q] = make_float2(m, l);
+    }
+}
+
 int gq_env(const char * name, int dflt) {
     const char * e = getenv(name);
     return e ? atoi(e) : dflt;
@@ -415,6 +667,95 @@ bool ggml_cuda_flash_attn_ext_gqa_wmma(ggml_backend_cuda_context & ctx, ggml_ten
     CUDA_CHECK(cudaGetLastError());
     gq_combine<<<dim3((unsigned) n_q, (unsigned) n_hq), GQ_D, 0, st>>>(pO.ptr, pml.ptr, splits, (int) n_q, (float *) dst->data);
     CUDA_CHECK(cudaGetLastError());
+    return true;
+#else
+    GGML_UNUSED_VARS(ctx, dst);
+    return false;
+#endif
+}
+
+bool ggml_cuda_flash_attn_ext_gqa_small(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+#if defined(GGML_USE_HIP)
+    static const int on     = gq_env("GGML_CUDA_FATTN_GQA_SMALL", 0);
+    static const int max_q  = gq_env("GGML_CUDA_FATTN_GQA_SMALL_MAX_Q", 16);
+    static const int min_kv = gq_env("GGML_CUDA_FATTN_GQA_SMALL_MIN_KV", GQ_KT);
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (on <= 0 || !GGML_CUDA_CC_IS_RDNA3(cc) || !amd_wmma_available(cc)) {
+        return false;
+    }
+    const ggml_tensor * Q = dst->src[0], * K = dst->src[1], * V = dst->src[2], * mask = dst->src[3];
+
+    float scale, max_bias, softcap;
+    memcpy(&scale,    (const float *) dst->op_params + 0, sizeof(float));
+    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&softcap,  (const float *) dst->op_params + 2, sizeof(float));
+
+    // n_s sequences, each with its own K/V stream and mask (a cache that is not unified)
+    const int64_t n_kv = K->ne[1], n_q = Q->ne[1], n_hq = Q->ne[2], n_hkv = K->ne[2], n_s = Q->ne[3];
+    const int64_t gqa  = n_hkv > 0 && n_hq % n_hkv == 0 ? n_hq / n_hkv : 0;
+    if (gqa < 1 || gqa > 256 || n_q < 1 || n_q > max_q) {
+        return false;
+    }
+    const bool shape_ok =
+        n_kv % GQ_KT == 0 && n_kv >= std::max(min_kv, GQ_KT) && n_kv <= INT32_MAX && n_q <= INT32_MAX/GQ_D && n_s >= 1 &&
+        n_hkv <= 65535 && n_hq <= 65535 &&
+        Q->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && Q->ne[0] == GQ_D &&
+        Q->nb[0] == 4 && Q->nb[1] % 16 == 0 && Q->nb[2] % 16 == 0 && Q->nb[3] % 16 == 0 && (uintptr_t) Q->data % 16 == 0 &&
+        K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 && K->ne[0] == GQ_D && K->ne[3] == n_s &&
+        V->ne[0] == GQ_D && V->ne[1] == n_kv && V->ne[2] == n_hkv && V->ne[3] == n_s &&
+        K->nb[0] == 2 && V->nb[0] == 2 && K->nb[1] % 16 == 0 && K->nb[2] % 16 == 0 && K->nb[3] % 16 == 0 &&
+        V->nb[1] == K->nb[1] && V->nb[2] == K->nb[2] && V->nb[3] == K->nb[3] &&
+        (uintptr_t) K->data % 16 == 0 && (uintptr_t) V->data % 16 == 0 &&
+        mask && mask->type == GGML_TYPE_F16 && mask->ne[0] == n_kv && mask->ne[1] >= n_q && mask->ne[2] == 1 && mask->ne[3] == n_s &&
+        mask->nb[0] == 2 && mask->nb[1] % 2 == 0 && mask->nb[3] % 2 == 0 && (uintptr_t) mask->data % 2 == 0 &&
+        !dst->src[4] && !dst->src[5] && !dst->src[6] && !dst->src[7] &&
+        max_bias == 0.0f && softcap == 0.0f && ggml_get_op_params_i32(dst, 4) == 0 &&
+        dst->ne[0] == GQ_D && dst->ne[1] == n_hq && dst->ne[2] == n_q && dst->ne[3] == n_s && ggml_is_contiguous(dst);
+    if (!shape_ok) {
+        return false;
+    }
+
+    // queries per workgroup: all of them when their columns fit (the small batches), otherwise query tiles of equal size,
+    // whole waves of 16 queries per head where the ratio leaves room for that
+    const int64_t qt_fit = 256/gqa >= 16 ? (256/gqa)/16*16 : 256/gqa;
+    const int64_t n_qt   = (n_q + qt_fit - 1)/qt_fit;
+    const int64_t qt     = (n_q + n_qt - 1)/n_qt;
+    if (n_qt > 65535) {
+        return false;
+    }
+
+    cudaStream_t st = ctx.stream();
+    const int n_kt = (int) (n_kv/GQ_KT);
+    // a pass over the keys per workgroup, split while the workgroups stay at 16 or fewer: a workgroup of 16 waves with this
+    // many registers has a workgroup processor of the GPU (20 on gfx1151) to itself, and more workgroups than those are
+    // slower than fewer (Nanbeige4.3-3B, 8 K/V heads, 1 token at 16k keys: 1 / 2 / 3 / 4 / 8 splits 62 / 49 / 59 / 60 / 74 ms
+    // per step). GGML_CUDA_FATTN_GQA_SMALL_SPLITS forces the count.
+    const int n_wg = (int) (n_qt*n_hkv);
+    static const int splits_env = gq_env("GGML_CUDA_FATTN_GQA_SMALL_SPLITS", 0);
+    int splits = splits_env > 0 ? splits_env : 16/n_wg;
+    splits = std::max(1, std::min(std::min(splits, 256), std::max(1, n_kt/4)));
+    const int kps = (n_kt + splits - 1)/splits;
+    splits = (n_kt + kps - 1)/kps;
+
+    ggml_cuda_pool_alloc<uint8_t> flags(ctx.pool(), (size_t) n_kt*n_qt);
+    ggml_cuda_pool_alloc<float>   pO(ctx.pool(), (size_t) splits*n_hq*n_q*GQ_D);
+    ggml_cuda_pool_alloc<float2>  pml(ctx.pool(), (size_t) splits*n_hq*n_q);
+    const int64_t ms = mask->nb[1]/2, qsq = Q->nb[1]/4, qsh = Q->nb[2]/4;
+    const dim3 grid((unsigned) n_qt, splits, (unsigned) n_hkv);
+    // the sequences one after the other: the partials are reused, the launches of a stream run in order
+    for (int64_t s = 0; s < n_s; ++s) {
+        const float * Qs = (const float *) ((const char *) Q->data + s*Q->nb[3]);
+        const char  * Ks = (const char *) K->data + s*K->nb[3], * Vs = (const char *) V->data + s*V->nb[3];
+        const half  * Ms = (const half *) ((const char *) mask->data + s*mask->nb[3]);
+        gq_small_flags<<<dim3(n_kt, (unsigned) n_qt), GQ_KT, 0, st>>>(Ms, ms, (int) n_q, (int) qt, flags.ptr);
+        CUDA_CHECK(cudaGetLastError());
+        gq_small<<<grid, GQ_NT, 0, st>>>(Qs, qsq, qsh, Ks, Vs, (int64_t) K->nb[1], (int64_t) K->nb[2], Ms, ms, flags.ptr,
+            (int) n_q, (int) qt, (int) gqa, (int) n_kv, (int) n_hq, kps, scale, pO.ptr, pml.ptr);
+        CUDA_CHECK(cudaGetLastError());
+        gq_combine<<<dim3((unsigned) n_q, (unsigned) n_hq), GQ_D, 0, st>>>(pO.ptr, pml.ptr, splits, (int) n_q,
+            (float *) dst->data + s*n_q*n_hq*GQ_D);
+        CUDA_CHECK(cudaGetLastError());
+    }
     return true;
 #else
     GGML_UNUSED_VARS(ctx, dst);

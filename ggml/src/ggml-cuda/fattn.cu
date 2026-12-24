@@ -11,6 +11,10 @@
 #include "fattn-gqa-wmma.cuh"
 #include "fattn-inkling.cuh"
 
+#include <atomic>
+#include <cinttypes>
+#include <cstdio>
+
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
 static __global__ void flash_attn_mask_to_KV_max(
@@ -1278,30 +1282,53 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     return f16_extra.end - (uintptr_t) dst->data;
 }
 
+// GGML_CUDA_FATTN_TRACE=<n>: print the kernel that takes each of the first n attention ops (measurement only)
+static void ggml_cuda_fattn_trace(const ggml_tensor * dst, const char * route) {
+    static const int limit = [] { const char * env = getenv("GGML_CUDA_FATTN_TRACE"); return env ? atoi(env) : 0; }();
+    static std::atomic<int> n_seen = 0;
+    if (limit <= 0 || n_seen.fetch_add(1) >= limit) {
+        return;
+    }
+    const ggml_tensor * Q = dst->src[0], * K = dst->src[1];
+    fprintf(stderr, "ggml_cuda_fattn_trace: %-18s n_q=%" PRId64 " n_kv=%" PRId64 " heads=%" PRId64 "/%" PRId64 " n_seq=%" PRId64 " K=%s rows=%d\n",
+        route, Q->ne[1], K->ne[1], Q->ne[2], K->ne[2], Q->ne[3], ggml_type_name(K->type), dst->src[5] ? 1 : 0);
+}
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
     if (ggml_cuda_flash_attn_ext_inkling_decode(ctx, dst)) {
+        ggml_cuda_fattn_trace(dst, "inkling_decode");
         return;
     }
     if (ggml_cuda_flash_attn_ext_inkling_smallbatch(ctx, dst)) {
+        ggml_cuda_fattn_trace(dst, "inkling_smallbatch");
         return;
     }
     if (ggml_cuda_flash_attn_ext_inkling_prefill(ctx, dst)) {
+        ggml_cuda_fattn_trace(dst, "inkling_prefill");
+        return;
+    }
+    if (ggml_cuda_flash_attn_ext_gqa_small(ctx, dst)) {
+        ggml_cuda_fattn_trace(dst, "gqa_small");
         return;
     }
     if (ggml_cuda_flash_attn_ext_gqa_wmma(ctx, dst)) {
+        ggml_cuda_fattn_trace(dst, "gqa_wmma");
         return;
     }
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
         case BEST_FATTN_KERNEL_TILE:
+            ggml_cuda_fattn_trace(dst, "tile");
             ggml_cuda_flash_attn_ext_tile(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_VEC:
+            ggml_cuda_fattn_trace(dst, "vec");
             ggml_cuda_flash_attn_ext_vec(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
+            ggml_cuda_fattn_trace(dst, "mma_f16");
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
             break;
     }
