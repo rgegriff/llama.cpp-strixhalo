@@ -576,6 +576,29 @@ weight matrix has one row of 3 values goes to the matrix-vector kernel with the 
 NVIDIA, and would have to say what the summation order is (it differs from both paths it replaces). A model-side
 alternative is to build the stream mixes from `SCALE` / `ADD` or a dedicated op, as the DSV4 hyper-connections do.
 
+## 23. Small-batch attention for grouped heads (Nanbeige4.3-3B)
+
+Added on top on 2026-12-24.
+
+- `HIP: fattn: attention over 1..16 queries for any number of query heads per K/V head (GGML_CUDA_FATTN_GQA_SMALL, default off)`
+- `tests : test-backend-ops: decode and draft-verify attention batches of grouped heads (Nanbeige4.3-3B shapes)`
+- `docs : small-batch attention for grouped heads: notes, FORK.md and PATCHSERIES.md`
+
+The kernel (`gq_small`) and its flag kernel are added to `fattn-gqa-wmma.cu` and share its helpers and its combine
+kernel; `fattn.cu` gets one early exit in front of the 16+ query kernel and the measurement switch
+`GGML_CUDA_FATTN_TRACE`. With the switch unset the logits are those of the base (mean KLD 0, max 5.6e-5 against the
+stored logits of the base build). Notes: `kernel-research/nanbeige-fa/NOTES.md`.
+
+Tests: `-o FLASH_ATTN_EXT` 5264/5264 with the switch off, on, and on with `GGML_CUDA_FATTN_GQA_SMALL_MAX_Q=4096`
+(288 new cases). Nanbeige4.3-3B Q8_0, f16 K/V, three interleaved rounds: one attention call 0.69 -> 0.33 ms (1 query),
+0.66 -> 0.33 ms (4), 1.60 -> 0.34 ms (8) at 16k keys and 1.64 -> 0.63, 1.35 -> 0.65, 3.32 -> 0.64 ms at 33k; a step
+of 1 / 4 / 8 tokens 64.6 / 64.9 / 112.6 -> 50.9 / 53.2 / 58.0 ms at 16k and 106.4 / 95.9 / 190.8 -> 63.2 / 64.1 / 70.2 ms
+at 32k. KLD against the switch off: at the floor that a change of the batch size sets on this model (0.02 at c2048).
+
+Upstreamability gaps: a second kernel beside the generic ones, RDNA 3 only, f16 K/V and head size 128 only, no
+`kv_rows` (unified cache), no bias other than the mask; the split count is tuned on one GPU. Upstream's own lever
+would be `ncols2` for ratios that are not powers of two in the generic kernels.
+
 ## Rebase onto 18e1bd7e5 (2026-12-22)
 
 Series 0-20 are carried in order; of series 3 the Q8_1 activation cache is gone and of series 21 the commit that
