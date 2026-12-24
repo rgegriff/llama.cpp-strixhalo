@@ -547,6 +547,53 @@ struct test_flash_attn_ext_swa : public test_flash_attn_ext {
     }
 };
 
+// Masks of decode and draft-verify batches: n_seq sequences (dim 3) with their own K/V stream, the queries are the last
+// nb positions of each sequence.
+// mask_mode 1: causal, the sequences have different lengths (the keys past the end of a sequence are masked);
+//           2: as 1, and some queries are fully masked;
+//           3: two sequences interleaved in one stream in runs of 96 keys, a query sees the keys of its own (q % 2).
+struct test_flash_attn_ext_seqs : public test_flash_attn_ext {
+    const int mask_mode;
+
+    test_flash_attn_ext_seqs(int64_t nh, int64_t gqa, int64_t n_seq, int64_t kv, int64_t nb, int mask_mode, bool cache_layout = true)
+        : test_flash_attn_ext(128, 128, nh, {gqa, n_seq}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16,
+                              cache_layout ? std::array<int32_t, 4>{0, 2, 1, 3} : std::array<int32_t, 4>{0, 1, 2, 3}),
+          mask_mode(mask_mode) {
+        GGML_ASSERT(kv > 0 && nb > 0 && nb <= kv && mask_mode >= 1 && mask_mode <= 3);
+    }
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + "," + VARS_TO_STR1(mask_mode);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        const int64_t n_seq = m->ne[3];
+        std::vector<ggml_fp16_t> data(ggml_nelements(m), ggml_fp32_to_fp16(-INFINITY));
+
+        for (int64_t is = 0; is < n_seq; ++is) {
+            // sequence 0 fills the cache, the others end earlier, not at a multiple of 64 keys
+            const int64_t n_used = std::max<int64_t>(nb, kv - is*std::min<int64_t>(328, kv/2 + 8));
+            for (int64_t iq = 0; iq < nb; ++iq) {
+                // (never every query of the op: the error is relative to the norm of the output)
+                if (mask_mode == 2 && ((is == n_seq - 1 && iq == 0 && n_seq*nb > 1) || (is == 0 && nb > 2 && iq == nb/2))) {
+                    continue;
+                }
+                const int64_t pos_q = n_used - nb + iq;
+                for (int64_t ik = 0; ik <= pos_q; ++ik) {
+                    if (mask_mode == 3 && (ik/96) % 2 != iq % 2 && ik != pos_q) {
+                        continue;
+                    }
+                    data[(is*nb + iq)*kv + ik] = ggml_fp32_to_fp16(0.0f);
+                }
+            }
+        }
+
+        ggml_backend_tensor_set(m, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+    }
+};
+
 // With one KV row, attention must return V for every query. Three queries exercise
 // tiled attention on RDNA3, which converts contiguous Q8_0 values to FP16.
 struct test_flash_attn_ext_q8_signed_values : public test_flash_attn_ext {
@@ -2061,6 +2108,36 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 16896, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+    // decode and draft-verify batches of 1 to 16 queries with many query heads per K/V head (Nanbeige4.3-3B: 48 heads
+    // over 8, ratio 6), in the cache layout: one and two sequences, causal masks over sequences of different lengths,
+    // fully masked queries, interleaved sequences, the random mask; key counts that are and are not a multiple of 256 or 64
+    for (int64_t nb : {1, 2, 3, 4, 5, 8, 12, 16}) {
+        for (int64_t kv : {256, 1088, 4096}) {
+            for (int64_t n_seq : {1, 2}) {
+                for (int mask_mode : {1, 2, 3}) {
+                    test_cases.emplace_back(new test_flash_attn_ext_seqs(8, 6, n_seq, kv, nb, mask_mode));
+                }
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {6, n_seq}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+            }
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_seqs(8, 6, 2, 1024, nb, 1, false));
+        test_cases.emplace_back(new test_flash_attn_ext_seqs(8, 6, 1, 1000, nb, 1));
+        test_cases.emplace_back(new test_flash_attn_ext_seqs(8, 6, 1, 16640, nb, 2));
+    }
+    for (int64_t gqa : {1, 2, 3, 4, 8, 16, 32}) {
+        for (int64_t nb : {1, 5, 9, 16}) {
+            for (int mask_mode : {1, 2}) {
+                test_cases.emplace_back(new test_flash_attn_ext_seqs(2, gqa, 2, 1024, nb, mask_mode));
+            }
+        }
+    }
+    // prompt batches of the same ratio, in whole and partial query tiles
+    for (int64_t nb : {17, 32, 61, 512}) {
+        for (int64_t kv : {1024, 4608}) {
+            test_cases.emplace_back(new test_flash_attn_ext_seqs(8, 6, 1, kv, nb, 1));
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+        }
+    }
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 3, {16, 1}, 1024, 80, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {3, 1}, 4096, 5, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     // many KV heads: split_k is 0 or 1 on small GPUs, so folded rows take the direct store
@@ -2516,4 +2593,11 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 16384, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     }
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 16384, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    // Nanbeige4.3-3B: 48 heads over 8 K/V heads, decode and draft-verify batches by depth, cache layout
+    // (FA_CAUSAL_MASK=1 for the mask of the model)
+    for (int kv : { 4096, 16384, 32768 }) {
+        for (int nb : { 1, 2, 4, 8, 16 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+        }
+    }
 }
