@@ -1656,6 +1656,11 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     }
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32,  16, 4, true,  256,  64, 384));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32,  16, 4, false, 256,  64, 384));
+    // fewer (token, slot) rows than experts: the tail of a prompt, a draft-verify batch
+    for (int n : {1, 2, 4, 5, 8, 15, 17}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8, true,  256, n, 128));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8, false, 256, n, 128));
+    }
 
     // MiniCPM5-15B-A2.5B Q8_0: 160 experts, 16 used, expert FFN 512 (gate/up read the token once, down reads every slot)
     for (int64_t n : {1, 7, 32, 64, 100, 512}) {

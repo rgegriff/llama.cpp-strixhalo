@@ -369,7 +369,10 @@ void ggml_cuda_mul_mat_q(
     ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), ne_get_rows + J_best-1); // Needs to be padded for unconditional memory access.
 
     const int ntj = ggml_cuda_mm_ids_n_tiles(ne02, ne_get_rows, J_best);
-    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), ntj);
+    // The Inkling MoE kernel plans its own expert-aligned tiles over the helper's: it needs one entry per expert on top of
+    // the full tiles also when there are fewer rows than that (a few tokens, many experts).
+    const int ntj_spec = use_inkling_moe ? (ne_get_rows + J_best - 1) / J_best + ne02 : ntj;
+    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), ntj_spec);
 
     // gate/up activations are broadcast across experts (ne11 == 1): quantize each token once and
     // scatter to its slots. ids_src1 then holds the inverse map (token slot -> compact row).
@@ -429,7 +432,7 @@ void ggml_cuda_mul_mat_q(
     if (use_inkling_moe) {
         GGML_ASSERT(ne03 == 1);
         ggml_cuda_mmq_inkling_moe(src0_d, src1_q8_1.get(), ids_dst.get(), (const int32_t *) ids->data, ids->nb[1] / ggml_element_size(ids),
-            tile_spec.get(), (float *) dst_d, ne00, ne01, ne02, ne12, n_expert_used, nb01, nb02, s1, ntj, stream);
+            tile_spec.get(), (float *) dst_d, ne00, ne01, ne02, ne12, n_expert_used, nb01, nb02, s1, ntj_spec, stream);
         return;
     }
 
