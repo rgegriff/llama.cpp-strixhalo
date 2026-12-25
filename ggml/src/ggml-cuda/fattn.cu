@@ -14,6 +14,8 @@
 #include <atomic>
 #include <cinttypes>
 #include <cstdio>
+#include <string>
+#include <vector>
 
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
@@ -1294,41 +1296,107 @@ static void ggml_cuda_fattn_trace(const ggml_tensor * dst, const char * route) {
         route, Q->ne[1], K->ne[1], Q->ne[2], K->ne[2], Q->ne[3], ggml_type_name(K->type), dst->src[5] ? 1 : 0);
 }
 
+// GGML_CUDA_FATTN_DUMP=<path prefix>: write the operands and the result of the attention ops number
+// GGML_CUDA_FATTN_DUMP_FROM (0 = the first) to FROM + GGML_CUDA_FATTN_DUMP_COUNT - 1, every GGML_CUDA_FATTN_DUMP_STEP-th,
+// as <prefix><n>.bin: a text header line (shapes, strides, scale), then the bytes each tensor spans (measurement only;
+// compare the result of a kernel with a double-precision evaluation of the same operands)
+static void ggml_cuda_fattn_dump(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, const char * route) {
+    static const char * prefix = getenv("GGML_CUDA_FATTN_DUMP");
+    if (!prefix) {
+        return;
+    }
+    static const int64_t from  = [] { const char * e = getenv("GGML_CUDA_FATTN_DUMP_FROM");  return e ? atoll(e) : 0; }();
+    static const int64_t count = [] { const char * e = getenv("GGML_CUDA_FATTN_DUMP_COUNT"); return e ? atoll(e) : 1; }();
+    static const int64_t step  = [] { const char * e = getenv("GGML_CUDA_FATTN_DUMP_STEP");  return e ? std::max<int64_t>(1, atoll(e)) : 1; }();
+    static std::atomic<int64_t> n_ops = 0;
+    const int64_t n = n_ops.fetch_add(1);
+    if (n < from || n >= from + count || (n - from) % step != 0) {
+        return;
+    }
+    const ggml_tensor * ts[4] = { dst->src[0], dst->src[1], dst->src[2], dst->src[3] };
+    if (!ts[3] || dst->src[5]) {
+        return;
+    }
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    float scale;
+    memcpy(&scale, (const float *) dst->op_params, sizeof(float));
+    const std::string path = std::string(prefix) + std::to_string(n) + ".bin";
+    FILE * f = fopen(path.c_str(), "wb");
+    if (!f) {
+        return;
+    }
+    std::string hdr = "route=" + std::string(route) + " scale=" + std::to_string(scale);
+    size_t spans[5];
+    const ggml_tensor * all[5] = { ts[0], ts[1], ts[2], ts[3], dst };
+    const char * names[5] = { "Q", "K", "V", "M", "O" };
+    for (int i = 0; i < 5; ++i) {
+        const ggml_tensor * t = all[i];
+        size_t span = ggml_type_size(t->type);
+        hdr += std::string(" ") + names[i] + "=" + ggml_type_name(t->type);
+        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+            span += (size_t) (t->ne[d] - 1)*t->nb[d];
+            hdr += ":" + std::to_string(t->ne[d]) + "," + std::to_string(t->nb[d]);
+        }
+        spans[i] = span;
+        hdr += ":" + std::to_string(span);
+    }
+    fprintf(f, "%s\n", hdr.c_str());
+    for (int i = 0; i < 5; ++i) {
+        std::vector<char> buf(spans[i]);
+        CUDA_CHECK(cudaMemcpy(buf.data(), all[i]->data, spans[i], cudaMemcpyDeviceToHost));
+        fwrite(buf.data(), 1, spans[i], f);
+    }
+    fclose(f);
+}
+
+static void ggml_cuda_flash_attn_ext_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const char * & route);
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const char * route = "";
+    ggml_cuda_flash_attn_ext_impl(ctx, dst, route);
+    ggml_cuda_fattn_trace(dst, route);
+    ggml_cuda_fattn_dump(ctx, dst, route);
+}
+
+static void ggml_cuda_flash_attn_ext_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const char * & route) {
     ggml_cuda_set_device(ctx.device);
+    if (ggml_cuda_flash_attn_ext_ref(ctx, dst)) {
+        route = "ref";
+        return;
+    }
     if (ggml_cuda_flash_attn_ext_inkling_decode(ctx, dst)) {
-        ggml_cuda_fattn_trace(dst, "inkling_decode");
+        route = "inkling_decode";
         return;
     }
     if (ggml_cuda_flash_attn_ext_inkling_smallbatch(ctx, dst)) {
-        ggml_cuda_fattn_trace(dst, "inkling_smallbatch");
+        route = "inkling_smallbatch";
         return;
     }
     if (ggml_cuda_flash_attn_ext_inkling_prefill(ctx, dst)) {
-        ggml_cuda_fattn_trace(dst, "inkling_prefill");
+        route = "inkling_prefill";
         return;
     }
     if (ggml_cuda_flash_attn_ext_gqa_small(ctx, dst)) {
-        ggml_cuda_fattn_trace(dst, "gqa_small");
+        route = "gqa_small";
         return;
     }
     if (ggml_cuda_flash_attn_ext_gqa_wmma(ctx, dst)) {
-        ggml_cuda_fattn_trace(dst, "gqa_wmma");
+        route = "gqa_wmma";
         return;
     }
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
         case BEST_FATTN_KERNEL_TILE:
-            ggml_cuda_fattn_trace(dst, "tile");
+            route = "tile";
             ggml_cuda_flash_attn_ext_tile(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_VEC:
-            ggml_cuda_fattn_trace(dst, "vec");
+            route = "vec";
             ggml_cuda_flash_attn_ext_vec(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
-            ggml_cuda_fattn_trace(dst, "mma_f16");
+            route = "mma_f16";
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
             break;
     }

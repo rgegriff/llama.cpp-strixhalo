@@ -2131,7 +2131,12 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             }
         }
     }
-    // prompt batches of the same ratio, in whole and partial query tiles
+    // prompt batches of the same ratio, in whole and partial query tiles, one sequence and two of different lengths
+    for (int64_t nb : {32, 61, 200}) {
+        for (int mask_mode : {1, 2}) {
+            test_cases.emplace_back(new test_flash_attn_ext_seqs(8, 6, 2, 1088, nb, mask_mode));
+        }
+    }
     for (int64_t nb : {17, 32, 61, 512}) {
         for (int64_t kv : {1024, 4608}) {
             test_cases.emplace_back(new test_flash_attn_ext_seqs(8, 6, 1, kv, nb, 1));
