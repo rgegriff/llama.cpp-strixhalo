@@ -582,18 +582,25 @@ Added on top on 2026-12-24.
 
 - `HIP: fattn: attention over 1..16 queries for any number of query heads per K/V head (GGML_CUDA_FATTN_GQA_SMALL, default off)`
 - `tests : test-backend-ops: decode and draft-verify attention batches of grouped heads (Nanbeige4.3-3B shapes)`
+- `HIP: fattn: prompt batches on the grouped-head kernel (GGML_CUDA_FATTN_GQA_SMALL=2); reference kernel and operand dump`
 - `docs : small-batch attention for grouped heads: notes, FORK.md and PATCHSERIES.md`
 
 The kernel (`gq_small`) and its flag kernel are added to `fattn-gqa-wmma.cu` and share its helpers and its combine
-kernel; `fattn.cu` gets one early exit in front of the 16+ query kernel and the measurement switch
-`GGML_CUDA_FATTN_TRACE`. With the switch unset the logits are those of the base (mean KLD 0, max 5.6e-5 against the
+kernel; `fattn.cu` gets one early exit in front of the 16+ query kernel and the measurement switches
+`GGML_CUDA_FATTN_TRACE`, `GGML_CUDA_FATTN_DUMP` and (in `fattn-gqa-wmma.cu`) `GGML_CUDA_FATTN_REF`. With the switch unset the logits are those of the base (mean KLD 0, max 5.6e-5 against the
 stored logits of the base build). Notes: `kernel-research/nanbeige-fa/NOTES.md`.
 
-Tests: `-o FLASH_ATTN_EXT` 5264/5264 with the switch off, on, and on with `GGML_CUDA_FATTN_GQA_SMALL_MAX_Q=4096`
-(288 new cases). Nanbeige4.3-3B Q8_0, f16 K/V, three interleaved rounds: one attention call 0.69 -> 0.33 ms (1 query),
+Tests: `-o FLASH_ATTN_EXT` 5270/5270 with the switch off, `=1` and `=2` (294 new cases). Nanbeige4.3-3B Q8_0, f16 K/V, three interleaved rounds: one attention call 0.69 -> 0.33 ms (1 query),
 0.66 -> 0.33 ms (4), 1.60 -> 0.34 ms (8) at 16k keys and 1.64 -> 0.63, 1.35 -> 0.65, 3.32 -> 0.64 ms at 33k; a step
 of 1 / 4 / 8 tokens 64.6 / 64.9 / 112.6 -> 50.9 / 53.2 / 58.0 ms at 16k and 106.4 / 95.9 / 190.8 -> 63.2 / 64.1 / 70.2 ms
-at 32k. KLD against the switch off: at the floor that a change of the batch size sets on this model (0.02 at c2048).
+at 32k. `=2` (prompt batches): pp512 1040 -> 1149 t/s at depth 0, 605 -> 905 at 4096, 258 -> 575 at 16384, 138 -> 390
+at 32768 (medians of three rounds).
+
+Accuracy: per call against a double-precision evaluation of operands dumped from the model, the kernel is 1.4e-4 to
+7.5e-4 off (the rounding of the scaled Q to fp16), the generic kernels 4e-4 to 7e-3 at 1..8 queries and 8e-3 to 2e-2 at
+512. In the model against the reference kernel (`GGML_CUDA_FATTN_REF=1`), 8 chunks at c8192: mean KLD 0.024 (code) and
+0.027 (wikitext) for `=2`, where the generic prompt kernel has 0.042 and 0.046 and reads a PPL 1.5 to 3% below the
+reference; batches of 8 are equal for both (0.026 to 0.030). `-o FLASH_ATTN_EXT` is 5270/5270 with `=1` and `=2`.
 
 Upstreamability gaps: a second kernel beside the generic ones, RDNA 3 only, f16 K/V and head size 128 only, no
 `kv_rows` (unified cache), no bias other than the mask; the split count is tuned on one GPU. Upstream's own lever

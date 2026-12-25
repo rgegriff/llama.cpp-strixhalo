@@ -1,7 +1,8 @@
 # nanbeige-fa: attention over 1..16 queries for grouped heads of any ratio (f16 K/V)
 
-Status: measured in the model (below); the prompt path (17+ queries) is not. Builds, 222 VGPRs, no scratch, 35840 B of LDS; `test-backend-ops -o FLASH_ATTN_EXT` 5264/5264 with the
-switch off, on, and on with `GGML_CUDA_FATTN_GQA_SMALL_MAX_Q=4096`.
+Status: measured in the model for 1..16 queries and for prompt batches; accuracy checked per call against double
+precision on operands dumped from the model, and in the model against a near-exact reference kernel. Builds, 222 VGPRs,
+no scratch, 35840 B of LDS; `test-backend-ops -o FLASH_ATTN_EXT` 5270/5270 with the switch off, `=1` and `=2`.
 
 ## The problem
 
@@ -61,8 +62,8 @@ One design for 1..16 queries; the ratio is a run-time argument (any ratio with `
   (the causal corner and interleaved sequences). The flag is read with `readfirstlane`, so the key loop and its
   barriers are scalar control flow; the loop ends at the split's last tile whatever the flags hold.
 - Sequences with their own stream are run one after the other with the same partial buffers.
-- More than 16 queries: the same kernel with query tiles (`GGML_CUDA_FATTN_GQA_SMALL_MAX_Q`, default 16). For ratio 6
-  a tile is 32 queries on 12 waves. That is the 16+ query prompt path, to be measured after the small batches.
+- More than 16 queries (`GGML_CUDA_FATTN_GQA_SMALL=2`): the same kernel with query tiles. For ratio 6 a tile is 32
+  queries on 12 waves. See 'Prompt path' below.
 
 Does 1 query need another design? Not by the arithmetic: 6 columns are one wave of WMMAs, about 1/20 of the time of
 the K/V read (estimate). Whether the staged loads reach the bandwidth floor at 1 query is the first thing to measure;
@@ -165,50 +166,93 @@ Same build, 1 token / 8 tokens, ms per step, K/V splits forced (8 K/V heads, so 
 - Default now: `splits = 16 / (query tiles x K/V heads)`, at least 1, at least 4 key tiles per split.
   `gq_attn` (the 16+ query kernel of ratios 4/8/16) still splits up to 32 workgroups; not re-examined.
 
-### KLD in the model (code text, c2048, 8 chunks, against the switch off in batches of 8)
+## Accuracy
 
-| run | mean KLD | max KLD | same top token |
+### Per call, against double precision, on operands from the model
+
+`GGML_CUDA_FATTN_DUMP` writes Q, K, V, the mask and the result of chosen attention ops; the same op is then evaluated
+in double from those operands. Code text, c8192, the calls of one batch near 8000 keys, 11 of the 44 calls each
+(relative L2 error over the op: min / median / max; worst single query):
+
+| queries | generic kernel | its error | new kernel |
 | --- | --- | --- | --- |
-| switch on, batches of 8 | 0.0213 +- 0.0032 | 12.8 | 97.40% |
-| floor: switch off, batches of 16 | 0.0226 +- 0.0037 | 12.8 | 97.26% |
-| floor: switch off, batches of 5 | 0.0195 +- 0.0033 | 14.6 | 97.51% |
-| switch on, batches of 16 | 0.0213 +- 0.0032 | 12.8 | 97.40% |
-| switch on, batches of 5 | 0.0217 +- 0.0033 | 16.4 | 97.14% |
-| batches of 1, 6 chunks: switch on against off | 0.0211 +- 0.0034 | 10.9 | 96.91% |
-| batches of 1, 6 chunks: switch off against the base (batches of 8) | 0.0232 +- 0.0034 | 12.2 | 96.64% |
-| batches of 1, 6 chunks: switch on against the base (batches of 8) | 0.0309 +- 0.0051 | 16.5 | 97.08% |
+| 1 | tile | 3.9e-4 / 1.3e-3 / 1.9e-3; 1.9e-3 | 1.4e-4 / 4.3e-4 / 7.5e-4; 7.5e-4 |
+| 2 | tile | 1.0e-3 / 2.4e-3 / 4.7e-3; 8.8e-3 | 1.6e-4 / 4.2e-4 / 7.0e-4; 7.1e-4 |
+| 4 | tile | 1.3e-3 / 3.2e-3 / 6.7e-3; 1.1e-2 | 1.6e-4 / 4.1e-4 / 6.0e-4; 7.1e-4 |
+| 5 | generic WMMA | 5.8e-4 / 1.6e-3 / 2.7e-3; 4.4e-3 | 1.6e-4 / 4.5e-4 / 6.1e-4; 8.8e-4 |
+| 8 | generic WMMA | 5.3e-4 / 1.5e-3 / 2.4e-3; 4.3e-3 | 1.5e-4 / 4.8e-4 / 7.5e-4; 1.4e-3 |
+| 512 (7680 keys) | generic WMMA | 7.9e-3 / 1.3e-2 / 2.2e-2; 9.3e-2 | 1.5e-4 / 4.4e-4 / 6.2e-4; 1.5e-3 |
 
-- The kernel moves the logits by what a change of the batch size moves them. That floor is high on this model and
-  text (0.02, where other models of this fork have 0.004), so a budget of 0.005 cannot be met by any change of
-  arithmetic here; PPL is 8.03 in all runs with batches of 8 and 16 (8.05 for the base run).
-- With the switch on, batches of 8 and of 16 give the same numbers to every printed digit: a query's result does not
-  depend on the other queries of its batch (same tiles, same splits, independent columns).
-- Batches of 1: the kernel alone moves the logits by 0.021, the same as a change of the batch size; both changes at
-  once give 0.031. (A first run with one chunk per arm had given 0.0445 against 0.0264, +- 0.017 and 0.011.)
-- c8192, 3 chunks, batches of 8: switch on 0.0406 +- 0.0036 (max 16.4, same top token 96.48%), floor (switch off,
-  batches of 16) 0.0464 +- 0.0041 (max 16.7, 96.43%). The batches of 5 and 1 at c8192 were not run yet.
-- The switch off against the build of the commit this branch starts from (c2048, batches of 8): mean KLD 0.000000,
-  max 0.000056, same top token 100%: the stored-logit precision, i.e. the same logits.
+- The new kernel's error is that of rounding the scaled Q to fp16 and nothing else: evaluating in double with only Q
+  rounded gives the same numbers call by call (median 4.4e-4). Rounding P to fp16 as well adds nothing visible, and a
+  variant that scaled P by 2^15 against fp16 subnormals changed neither these numbers nor the logits; it is not kept.
+- The generic kernels are 3 to 8 times farther from the exact result at 1..8 queries and 20 to 50 times at 512 queries,
+  where a query can be 9% off. (The generic WMMA kernel accumulates the P V sums in fp16.)
+- The reference kernel (`GGML_CUDA_FATTN_REF=1`: Q and K in double sums, softmax and P V sums in double, S and P held
+  as f32) is 3e-6 to 4e-6 from the double evaluation on 5 of 6 calls checked and 2.7e-5 on one.
 
-One reading of the split result (not tested): 16 workgroups already move ~220 GB/s, the most this machine streams, and 8
-move half of that, so a workgroup alone is bound by its own load-compute-barrier chain and 16 of them by the memory.
-The runs with 24 to 64 workgroups are slower than the count of passes over 20 processors explains (2 passes of 1/4
-of the keys should equal 1 pass of 1/2), so the per-tile time itself rises once more workgroups are in flight than
-the memory can feed.
+### In the model, against the reference kernel
 
-## Prompt path (17+ queries), first look only
+`llama-perplexity`, 8 chunks, base = the reference kernel in 512-token batches (same K/V cache, same other ops).
+PPL; mean KLD against the reference; same top token:
 
-`GGML_CUDA_FATTN_GQA_SMALL_MAX_Q=4096`, one round, median of 4 repetitions, tokens/s off -> on: depth 0 pp512
-1274 -> 1164 (slower), pp2048 920 -> 1102; depth 4096 pp512 611 -> 869, pp2048 566 -> 841; depth 16384 pp512 259 -> 587,
-pp2048 249 -> 572. Forcing 2 or 4 splits changes nothing or loses 1-5% (512 queries are already 128 workgroups).
-Not tested further: KLD, more rounds, why the first 512 tokens of an empty context are slower. The default stays 16.
+| text, context | reference | new, 512-token batches | generic, 512 | no flash attention, 512 | new, batches of 8 | generic, batches of 8 |
+| --- | --- | --- | --- | --- | --- | --- |
+| code, c2048 | 8.0604 | 8.0602; 0.0153 +- 0.0018; 97.47% | 8.0007; 0.0183 +- 0.0022; 97.20% | 8.0075; 0.0215 +- 0.0024; 96.76% | 8.0341; 0.0167 +- 0.0020; 97.45% | 8.0485; 0.0167 +- 0.0021; 97.39% |
+| wikitext, c2048 | 29.66 | 29.79; 0.0118 +- 0.0018; 97.28% | 29.61; 0.0135 +- 0.0022; 97.04% | 29.68; 0.0169 +- 0.0025; 97.01% | 29.82; 0.0125 +- 0.0021; 97.29% | 29.68; 0.0129 +- 0.0024; 97.09% |
+| code, c8192 | 5.3636 | 5.3601; 0.0244 +- 0.0018; 97.58% | 5.2787; 0.0423 +- 0.0023; 96.70% | 5.3194; 0.0448 +- 0.0024; 96.49% | 5.3694; 0.0262 +- 0.0019; 97.59% | 5.3563; 0.0263 +- 0.0018; 97.44% |
+| wikitext, c8192 | 50.93 | 51.06; 0.0267 +- 0.0019; 96.66% | 49.37; 0.0463 +- 0.0025; 95.08% | 49.54; 0.0525 +- 0.0028; 94.87% | 50.91; 0.0304 +- 0.0021; 96.53% | 50.83; 0.0277 +- 0.0020; 96.55% |
+
+- At c8192 the reference lands on the new kernel's PPL on both texts. The generic prompt kernel and the path without
+  flash attention read 1.5 to 3% lower and are about twice as far from the reference in KLD: their lower PPL is a side
+  effect of their rounding, not a better model. Without flash attention is not a reference.
+- At c2048, and in batches of 8 at both sizes, the new and the generic kernels are equally close to the reference
+  within the error bars (wikitext c2048: the new kernel's PPL is 0.4% above the reference, the generic one's 0.2% below).
+- Even the most exact kernel is 0.012 to 0.027 from the reference: on this model a rounding difference of 4e-4 per
+  attention call already moves the logits by that much (max KLD 9 to 20 in every run). A KLD budget of 0.005 has no
+  meaning here; compare kernels by their distance to the reference.
+
+Earlier comparisons, kept for the record, used the generic kernel as the base and so measured the distance between
+two kernels: batches of 8, new against generic 0.0213 (c2048) and 0.0406 (c8192, where PPL read 9.875 against 9.788
+on 3 chunks), with generic-against-generic at another batch size 0.0195 to 0.0226 and 0.0464; batches of 1 (6 chunks)
+0.0211; 512-token batches 0.0187 (c2048) and 0.0700 (c8192, PPL 9.844 against 9.555 on 3 chunks), where changing only
+the ubatch size gives exactly 0. Those PPL gaps are the generic kernels' errors, as the table above shows.
+The switch off against the build this branch starts from: mean KLD 0, max 5.6e-5 (the stored-logit precision).
+
+## Prompt path (`GGML_CUDA_FATTN_GQA_SMALL=2`: 17 queries and more)
+
+tokens/s, three interleaved rounds off / on (median of 5 repetitions per run):
+
+| depth | batch | off | on |
+| --- | --- | --- | --- |
+| 0 | 200 | 962 / 962 / 968 | 1047 / 1008 / 990 |
+| 0 | 512 | 1040 / 1046 / 1032 | 1122 / 1156 / 1149 |
+| 0 | 2048 | 922 / 917 / 900 | 1096 / 1096 / 1095 |
+| 4096 | 200 | 556 / 560* / 572 | 860 / 829 / 853 |
+| 4096 | 512 | 612 / 595* / 605 | 905 / 855 / 911 |
+| 4096 | 2048 | 560 / 530* / 558 | 890 / 830 / 887 |
+| 16384 | 200 | 241 / 241* / 241 | 558 / 535 / 557 |
+| 16384 | 512 | 260 / 254* / 258 | 575 / 574 / 586 |
+| 16384 | 2048 | 250 / 244* / 247 | 566 / 568 / 566 |
+| 32768 | 200 | 131 / 133 / 134 | 381 / 384 / 384 |
+| 32768 | 512 | 137 / 138 / 142 | 391 / 390 / 384 |
+| 32768 | 2048 | 135 / 130 / 138 | 387 / 387 / 387 |
+
+`*`: another process used about 9 s of CPU during the round-2 "off" runs at 4096 and 16384.
+
+- Batches of 32 / 64 / 128 / 256 / 512 at depth 0 (40 repetitions, 3 rounds, GPU clock ~1950 MHz and 53 W in all):
+  off 574 / 766 / 831 / 966 / 1024, on 632 / 840 / 873 / 1019 / 1121 tokens/s (medians of the rounds). At depths 256 to
+  4096 the gain grows from 8-17% to 39-73% (2 rounds). No key count was found below which the kernel loses, so
+  `GGML_CUDA_FATTN_GQA_SMALL_PROMPT_MIN_KV` stays at 64. A first look with 4 repetitions had shown pp512 at depth 0
+  slower (1274 against 1164); that "off" value was an outlier of a too short run.
+- The split count: 512 queries are 128 workgroups before any split; forcing 2 or 4 splits changes nothing or loses 1-5%.
 
 ## Open questions
 
 1. Why more workgroups than workgroup processors are slower than fewer, and whether 17..20 would beat 16 (8 K/V heads
    only allow multiples of 8).
 2. Two sequences run as two launches in a row; one launch with both was not tried.
-3. The c8192 KLD in batches of 5 and 1 was not run.
+3. The remaining error is Q rounded to fp16. Splitting Q into two fp16 parts would remove it at twice the S WMMAs; not tried.
 4. The AMD RDNA3 ISA guide could not be fetched from this machine (the vendor's page redirects to a script-driven
    portal, the mirror answers with a script challenge); the WMMA operand layout and the LDS/register limits used
    here are those probed and recorded in `fa-smallbatch/NOTES.md` and `prefill/NOTES.md`.
