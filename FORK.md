@@ -313,6 +313,12 @@ Inkling 2 DSpark draft (the path #34340 changed under `LLAMA_DSPARK_GREEDY_CHAIN
 switches in a server, the K/V row lists in a qwen4exp model, Qwen4-35B-A3B Q8_0, and any model at depth. Check the
 DSpark draft (accepted tokens and speed against the running build) before a server moves to this base.
 
+Checked on 2026-12-25: llama-server with Inkling 2 Mini IQ4_NL, a q8_0 cache, the DSpark draft at 7 tokens and
+`LLAMA_DSPARK_GREEDY_CHAIN=1`, against a build of the previous base. It aborted on the first request in the MoE kernel
+(`mmq-inkling-moe.cu`): since #34173 upstream's tile list can be shorter than the plan of that kernel, for batches of up
+to 18 tokens. Fixed, with `-o MUL_MAT_ID` cases of 1 to 17 tokens over 128 experts. With the fix: right answers on prose,
+code, an edit and a 16k-token prompt, decode speed and accepted drafts level with the previous base or slightly better.
+
 Known and unchanged: `test-backend-ops -o SHORT_CONV` with `GGML_CUDA_INKLING2_FUSION=0` (see the previous rebase).
 
 ## Rebase onto 0da2b846c (2026-12-14)
